@@ -1,0 +1,25 @@
+{
+  "name": "OpenCode Infinite",
+  "short_name": "OpenCode",
+  "description": "OpenCode Infinite standalone phone app - 500 MB attachments, audible video/audio, all 31 models unlimited.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#060a13",
+  "theme_color": "#060a13",
+  "icons": [
+    {
+      "src": "./icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
