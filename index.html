@@ -42,6 +42,10 @@
       <div id="engine" class="engine"></div>
     </section>
 
+    <section id="view-media" class="view hidden">
+      <div id="media" class="engine"></div>
+    </section>
+
     <section id="view-chat" class="view chat-view hidden">
       <div class="chat-head">
         <button id="chatBack" class="icon-btn" type="button" aria-label="Back">&#8249;</button>
@@ -78,6 +82,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.6 3.6c-.65.5-1.4.03-1.4-.78V5.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Chats</span>
     </button>
+    <button data-tab="media" class="tab" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="8.5" cy="9.5" r="1.7" fill="currentColor"/><path d="m4 17 4.6-4.2 3.4 3 2.8-2.4L20 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+      <span>Media</span>
+    </button>
     <button data-tab="engine" class="tab" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12L13 2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Engine</span>
@@ -107,11 +115,22 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+<div id="lockScreen" class="lock-screen hidden" role="dialog" aria-modal="true" aria-label="App lock">
+  <div class="lock-card">
+    <div class="lock-glyph" aria-hidden="true">&gt;_</div>
+    <div class="lock-title">OpenCode Infinite</div>
+    <div class="lock-sub">Enter your PIN to unlock</div>
+    <input id="lockPin" class="field lock-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" placeholder="PIN" aria-label="PIN">
+    <button id="lockUnlockBtn" class="btn primary lock-btn" type="button">Unlock</button>
+    <div id="lockMsg" class="lock-msg" role="alert"></div>
+  </div>
+</div>
+
 <input id="fileCameraPhoto" class="hidden" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
 <input id="fileCameraVideo" class="hidden" type="file" accept="video/*" capture="environment" tabindex="-1" aria-hidden="true">
 <input id="fileMedia" class="hidden" type="file" accept="image/*,video/*" multiple tabindex="-1" aria-hidden="true">
 <input id="fileDocs" class="hidden" type="file" multiple tabindex="-1" aria-hidden="true">
 
-<script src="./standalone.js?v=2.8"></script>
+<script src="./standalone.js?v=2.9"></script>
 </body>
 </html>
