@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#060a13">
-<meta name="color-scheme" content="dark">
+<meta name="theme-color" id="themeColor" content="#000000">
+<meta name="color-scheme" content="dark light">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>OpenCode Infinite</title>
@@ -23,7 +23,10 @@
         <div class="brand-sub" id="brandSub">standalone &middot; on this phone</div>
       </div>
     </div>
-    <button id="netPill" class="status-pill good" type="button" aria-label="Engine status"><i class="dot" id="netDot"></i><span id="netText">online</span></button>
+    <div class="topbar-actions">
+      <button id="themeBtn" class="theme-toggle" type="button" aria-label="Toggle dark and light theme" title="Dark / light theme">&#9790;</button>
+      <button id="netPill" class="status-pill good" type="button" aria-label="Engine status"><i class="dot" id="netDot"></i><span id="netText">online</span></button>
+    </div>
   </header>
 
   <main id="main">
