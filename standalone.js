@@ -1,4 +1,15 @@
 // OpenCode Infinite - standalone on-phone client (runs inside the Android WebView from bundled assets).
+// v2.8:
+//  - real-model catalog built from the live Zen list (https://opencode.ai/zen/v1/models): 92 chat models
+//    from OpenAI, Anthropic, Google, xAI, DeepSeek, Qwen, Z.ai, Moonshot, MiniMax, Mistral, Meta, NVIDIA,
+//    Tencent, Xiaomi, Amazon, Recursive and OpenCode + 4 keyless free models + Custom API.
+//  - exact routing, no substitution: each pick calls its own provider with the exact model id - OpenAI /
+//    Anthropic / Google Gemini / xAI / DeepSeek direct with the Engine key first (DeepSeek Flash uses
+//    the provider name deepseek-flash), then OpenCode Zen with the saved Zen key under the same id.
+//    Free Zen models use the keyless public bearer; the Pollinations entry names its real served model
+//    (Nemotron 3.5 Lightning 30B via openai-fast); LLM7 entries are its real turbo models. If the picked
+//    model cannot be reached the chat shows that model's key prompt or upstream error - never another model.
+//  - Gemini direct SSE consumer (streamGenerateContent?alt=sse), OpenAI/xAI exact chat completions.
 // v2.7:
 //  - camera attach: app-private CaptureProvider target (content:// write grant) + result probe
 //    (provider uri, file path, data.getData, ClipData, extras, Bitmap, newest MediaStore row)
@@ -28,29 +39,36 @@
 // at https://oci-attach.local/a/<id>; documents are read on the phone (PDF/DOCX/XLSX/PPTX/ODT/EPUB/
 // RTF/OLE text extraction) and their text goes into the prompt; images go as vision blocks when the
 // endpoint accepts them (plain-text retry otherwise); videos show inline with sound and are noted for
-// the model. Routing is phone-side: every model (all 17 ChatGPT entries first) falls back to the
-// keyless ChatGPT free pool (Pollinations openai-fast) -> LLM7 backup; opencode/Astra -> OpenCode Zen
-// gateway -> free pool; DeepSeek -> DeepSeek key -> Zen -> free pool; Claude -> Anthropic key -> free
-// pool; custom endpoint -> free pool if the configured endpoint fails.
+// the model. v2.8 routing is phone-side and exact: every catalog entry is a real id from the live
+// OpenCode Zen list (2026-12-27) with its own provider. ChatGPT -> api.openai.com (OpenAI key),
+// Claude -> api.anthropic.com, Gemini -> generativelanguage.googleapis.com, Grok -> api.x.ai,
+// DeepSeek -> api.deepseek.com, all under the exact picked id, then the same id via OpenCode Zen
+// when a Zen key is saved; paid Zen models -> Zen key; 9 zero-cost Zen models -> keyless public
+// bearer; free text -> Pollinations openai-fast (Nemotron 3.5 Lightning) and 3 LLM7 turbo ids.
+// No route silently falls back to a different model: failure throws that model's key prompt or
+// provider error.
 (function () {
   'use strict';
 
   var STORE_KEY = 'oci_standalone_v1';
   var FREE_ENDPOINT = 'https://text.pollinations.ai/openai';
   var LLM7_ENDPOINT = 'https://api.llm7.io/v1/chat/completions';
-  var LLM7_MODELS = ['gpt-oss:20b', 'mistral-Nemo-Instruct-2407', 'gemma4:31b'];
-  var LLM7_VISION_MODELS = ['gemma4:31b', 'minimax-m3'];
+  var LLM7_MODELS = ['gpt-oss:20b', 'gemma4:31b', 'mistral-Nemo-Instruct-2407'];
+  var LLM7_VISION_MODELS = ['gemma4:31b'];
   var LLM7_CHAR_LIMIT = 40000;
   var IMAGE_ENDPOINT = 'https://image.pollinations.ai/prompt/';
   var IMAGE_GEN_ENDPOINT = 'https://gen.pollinations.ai/image/';
   var IMAGE_LIMIT_SECONDS = 45; // Pollinations keyless free tier: 1 image / 45 s per network IP (HTTP 402 FREE_LIMIT)
   var IMAGE_MAX_AUTO_RETRIES = 3;
   var ANTHROPIC_ENDPOINT = 'https://api.anthropic.com/v1/messages';
+  var OPENAI_ENDPOINT = 'https://api.openai.com/v1/chat/completions';
+  var XAI_ENDPOINT = 'https://api.x.ai/v1/chat/completions';
+  var GEMINI_ENDPOINT_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
   var ZEN_ENDPOINT = 'https://opencode.ai/zen/v1/chat/completions';
   var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   var FREE_CHAR_LIMIT = 14500;
   var ZEN_CHAR_LIMIT = 60000;
-  var APP_VERSION = '2.7';
+  var APP_VERSION = '2.8';
   var VIDEO_MIN_SECONDS = 600;      // 10 minutes
   var VIDEO_MAX_SECONDS = 1800;     // 30 minutes
   var VIDEO_DEFAULT_SECONDS = 600;  // 10 minutes
@@ -107,53 +125,164 @@
   var IMAGE_HINT = "The user's request is an image request. You MUST include a ```image block with a rich visual prompt (plus at most one short caption line). The app generates the real picture from that prompt.";
   var VIDEO_HINT = "The user's request is a video/animation request. You MUST include ONE ```html title=index.html block whose body is a full-screen <canvas> animation drawn every frame with requestAnimationFrame, looping cleanly, visually striking and continuous for minutes (the app records it into a real video file for 10-30 minutes automatically). Keep it fully self-contained: no external images, fonts, libraries, audio or network calls.";
 
-  // Full bridge catalog (31 models) + Custom API, with on-phone routing per kind:
-  //  free     - Pollinations free pool alias(es), then LLM7 backup
-  //  zen      - OpenCode Zen gateway (keyless), then free pool, then LLM7 backup
-  //  deepseek - DeepSeek API key from Engine (if saved) -> Zen -> free pool + LLM7 backup
-  //  claude   - Anthropic key from Engine (if saved) -> free pool + LLM7 backup
-  //  custom   - OpenAI-compatible endpoint from Engine
-  // ctx = live limit.context from the bridge catalog (/api/oc/api/model), shown in the picker row.
+  // v2.8 real-model catalog: every id below is the live model id from the OpenCode Zen list
+  // (https://opencode.ai/zen/v1/models, 2026-12-27) with its canonical provider from canonical_id.
+  // kind tells streamReply where the exact id is sent:
+  //  openai / anthropic / google / xai - vendor API first with the Engine key (exact id), then
+  //                                      OpenCode Zen with the Zen key, same id
+  //  deepseek                          - api.deepseek.com with the DeepSeek key (api name from
+  //                                      `api`, e.g. deepseek-flash), then Zen, same id
+  //  zen                               - OpenCode Zen with the saved Zen key (paid ids, exact id)
+  //  zen-free                          - OpenCode Zen keyless public bearer (9 zero-cost Zen models)
+  //  free                              - Pollinations text free (openai-fast -> Nemotron 3.5 Lightning 30B)
+  //  llm7                              - LLM7.io turbo tier (keyless), exact id
+  //  custom                            - OpenAI-compatible endpoint from Engine
+  // No kind falls back to a different model. free: true = zero-cost route (FREE tag in the picker).
+  // ctx = live limit.context from Zen; cost = Zen list price per 1M tokens ($in/$out).
   var MODELS = {
-    // opencode free (Zen gateway)
-    'deepseek-v4.1-flash-free': { provider: 'opencode', id: 'deepseek-v4.1-flash-free', label: 'DeepSeek V4.1 Flash 1214 Free', ctx: 200000, free: true, kind: 'zen', zen: ['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash'] },
-    'muse-ember-1.1-free': { provider: 'opencode', id: 'muse-ember-1.1-free', label: 'Muse Ember 1.1 Free', ctx: 1048576, free: true, kind: 'zen', zen: ['muse-ember-1.1-free'] },
-    'flint-v1.1-free': { provider: 'opencode', id: 'flint-v1.1-free', label: 'Flint 1.1 Free', ctx: 262144, free: true, kind: 'zen', zen: ['flint-v1.1-free'] },
-    'hy4-flash-free': { provider: 'opencode', id: 'hy4-flash-free', label: 'Hy4.1 flash Free', ctx: 1048576, free: true, kind: 'zen', zen: ['hy4-flash-free'] },
-    'iceman-free': { provider: 'opencode', id: 'iceman-free', label: 'Iceman Free', ctx: 262144, free: true, kind: 'zen', zen: ['iceman-free'] },
-    'nemotron-3.5-super-vl-free': { provider: 'opencode', id: 'nemotron-3.5-super-vl-free', label: 'Nemotron 3.5 Super VL Free', ctx: 1048576, free: true, kind: 'zen', zen: ['nemotron-3.5-super-vl-free'] },
-    'mimo-v2.6-flash-free': { provider: 'opencode', id: 'mimo-v2.6-flash-free', label: 'MiMo-V2.6-Flash Free', ctx: 200000, free: true, kind: 'zen', zen: ['mimo-v2.6-flash-free'] },
-    'nemotron-3.5-lightning-free': { provider: 'opencode', id: 'nemotron-3.5-lightning-free', label: 'Nemotron 3.5 Lightning Free', ctx: 262144, free: true, kind: 'zen', zen: ['nemotron-3.5-lightning-free'] },
-    'big-pickle': { provider: 'opencode', id: 'big-pickle', label: 'Big Pickle', ctx: 200000, free: true, kind: 'zen', zen: ['big-pickle'] },
-    // deepseek (Engine key -> direct, else Zen / free pool)
-    'deepseek-flash': { provider: 'deepseek', id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash 1214', ctx: 1048576, free: false, kind: 'deepseek', ds: ['deepseek-chat'], zen: ['deepseek-v4.1-flash-free'] },
-    'deepseek-v4-pro': { provider: 'deepseek', id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', ctx: 1048576, free: false, kind: 'deepseek', ds: ['deepseek-reasoner', 'deepseek-chat'], zen: ['deepseek-v4-pro'] },
-    // chatgpt free pool
-    'gpt-free': { provider: 'chatgpt', id: 'gpt-free', label: 'ChatGPT Free (unlimited)', ctx: 12000, free: true, kind: 'free', pool: ['openai-fast'] },
-    'gpt-openai': { provider: 'chatgpt', id: 'gpt-openai', label: 'ChatGPT OpenAI (free)', ctx: 12000, free: true, kind: 'free', pool: ['openai', 'openai-fast'] },
-    'gpt-oss': { provider: 'chatgpt', id: 'gpt-oss', label: 'ChatGPT OSS (free)', ctx: 12000, free: true, kind: 'free', pool: ['gpt-oss', 'openai-fast'] },
-    'gpt-oss-20b': { provider: 'chatgpt', id: 'gpt-oss-20b', label: 'ChatGPT OSS 20B (free)', ctx: 12000, free: true, kind: 'free', pool: ['gpt-oss-20b', 'openai-fast'] },
-    'gpt-reasoning': { provider: 'chatgpt', id: 'gpt-reasoning', label: 'ChatGPT Reasoning (free)', ctx: 12000, free: true, kind: 'free', pool: ['ovh-reasoning', 'openai-fast'] },
-    // chatgpt Astra (Zen attempt, then free pool)
-    'gpt-6.3-astra': { provider: 'chatgpt', id: 'gpt-6.3-astra', label: 'ChatGPT 6.3 Astra', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra'], pool: ['openai', 'openai-fast'] },
-    'gpt-6.2-astra': { provider: 'chatgpt', id: 'gpt-6.2-astra', label: 'ChatGPT 6.2 Astra', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-6-astra'], pool: ['openai', 'openai-fast'] },
-    'gpt-6.1-terra': { provider: 'chatgpt', id: 'gpt-6.1-terra', label: 'ChatGPT 6.1 Terra', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6.1-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-6.1-sol': { provider: 'chatgpt', id: 'gpt-6.1-sol', label: 'ChatGPT 6.1 Sol', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-6-astra': { provider: 'chatgpt', id: 'gpt-6-astra', label: 'ChatGPT 6 Astra', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra'], pool: ['openai', 'openai-fast'] },
-    'gpt-6-sol': { provider: 'chatgpt', id: 'gpt-6-sol', label: 'ChatGPT 6 Sol', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-6.2-sol': { provider: 'chatgpt', id: 'gpt-6.2-sol', label: 'ChatGPT 6.2 Sol', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-6-luna': { provider: 'chatgpt', id: 'gpt-6-luna', label: 'ChatGPT 6 Luna', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-6-luna', 'gpt-5.6-luna'], pool: ['openai', 'openai-fast'] },
-    'gpt-reserve': { provider: 'chatgpt', id: 'gpt-reserve', label: 'ChatGPT Reserve', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-reserve', 'gpt-6.3-astra', 'gpt-6.1-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-5.6-sol': { provider: 'chatgpt', id: 'gpt-5.6-sol', label: 'ChatGPT 5.6 Sol', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-5.6-sol', 'gpt-6-sol'], pool: ['openai', 'openai-fast'] },
-    'gpt-5.6-terra': { provider: 'chatgpt', id: 'gpt-5.6-terra', label: 'ChatGPT 5.6 Terra', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-5.6-terra', 'gpt-6.1-terra'], pool: ['openai', 'openai-fast'] },
-    'gpt-5.6-luna': { provider: 'chatgpt', id: 'gpt-5.6-luna', label: 'ChatGPT 5.6 Luna', ctx: 1000000, free: false, kind: 'zen', zen: ['gpt-5.6-luna', 'gpt-6-luna'], pool: ['openai', 'openai-fast'] },
-    // claude (Anthropic key -> direct, else free pool)
-    'claude-opus': { provider: 'claude', id: 'claude-opus', label: 'Claude Opus 5.6', ctx: 200000, free: false, kind: 'claude', model: 'claude-opus-5-6', candidates: ['claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-6', 'claude-opus-4-5'] },
-    'claude-sonnet': { provider: 'claude', id: 'claude-sonnet', label: 'Claude Sonnet 5.5', ctx: 200000, free: false, kind: 'claude', model: 'claude-sonnet-5-5', candidates: ['claude-sonnet-5-5', 'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5'] },
-    'claude-haiku': { provider: 'claude', id: 'claude-haiku', label: 'Claude Haiku 5.5', ctx: 200000, free: false, kind: 'claude', model: 'claude-haiku-5-5', candidates: ['claude-haiku-5-5', 'claude-haiku-4-5'] },
+    // openai
+    'gpt-5': { provider: 'openai', id: 'gpt-5', label: 'GPT-5', ctx: 400000, cost: '$1.07/$8.5', vision: true, kind: 'openai' },
+    'gpt-5-codex': { provider: 'openai', id: 'gpt-5-codex', label: 'GPT-5 Codex', ctx: 400000, cost: '$1.07/$8.5', vision: true, kind: 'openai' },
+    'gpt-5.1': { provider: 'openai', id: 'gpt-5.1', label: 'GPT-5.1', ctx: 400000, cost: '$1.07/$8.5', vision: true, kind: 'openai' },
+    'gpt-5.1-codex': { provider: 'openai', id: 'gpt-5.1-codex', label: 'GPT-5.1 Codex', ctx: 400000, cost: '$1.07/$8.5', vision: true, kind: 'openai' },
+    'gpt-5.1-codex-max': { provider: 'openai', id: 'gpt-5.1-codex-max', label: 'GPT-5.1 Codex Max', ctx: 400000, cost: '$1.25/$10', vision: true, kind: 'openai' },
+    'gpt-5.1-codex-mini': { provider: 'openai', id: 'gpt-5.1-codex-mini', label: 'GPT-5.1 Codex Mini', ctx: 400000, cost: '$0.25/$2', vision: true, kind: 'openai' },
+    'gpt-5.2': { provider: 'openai', id: 'gpt-5.2', label: 'GPT-5.2', ctx: 400000, cost: '$1.75/$14', vision: true, kind: 'openai' },
+    'gpt-5.2-codex': { provider: 'openai', id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', ctx: 400000, cost: '$1.75/$14', vision: true, kind: 'openai' },
+    'gpt-5.3-codex': { provider: 'openai', id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', ctx: 400000, cost: '$1.75/$14', vision: true, kind: 'openai' },
+    'gpt-5.3-codex-spark': { provider: 'openai', id: 'gpt-5.3-codex-spark', label: 'GPT-5.3 Codex Spark', ctx: 128000, cost: '$1.75/$14', vision: false, kind: 'openai' },
+    'gpt-5.4': { provider: 'openai', id: 'gpt-5.4', label: 'GPT-5.4', ctx: 1050000, cost: '$2.5/$15', vision: true, kind: 'openai' },
+    'gpt-5.4-mini': { provider: 'openai', id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', ctx: 400000, cost: '$0.75/$4.5', vision: true, kind: 'openai' },
+    'gpt-5.4-nano': { provider: 'openai', id: 'gpt-5.4-nano', label: 'GPT-5.4 Nano', ctx: 400000, cost: '$0.2/$1.25', vision: true, kind: 'openai' },
+    'gpt-5.4-pro': { provider: 'openai', id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', ctx: 1050000, cost: '$30/$180', vision: true, kind: 'openai' },
+    'gpt-5.5': { provider: 'openai', id: 'gpt-5.5', label: 'GPT-5.5', ctx: 1050000, cost: '$5/$30', vision: true, kind: 'openai' },
+    'gpt-5.5-pro': { provider: 'openai', id: 'gpt-5.5-pro', label: 'GPT-5.5 Pro', ctx: 1050000, cost: '$30/$180', vision: true, kind: 'openai' },
+    'gpt-5.6-luna': { provider: 'openai', id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', ctx: 1050000, cost: '$0.2/$1.2', vision: true, kind: 'openai' },
+    'gpt-5.6-sol': { provider: 'openai', id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', ctx: 1050000, cost: '$4/$20', vision: true, kind: 'openai' },
+    'gpt-5.6-terra': { provider: 'openai', id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', ctx: 1050000, cost: '$2/$12', vision: true, kind: 'openai' },
+    'gpt-6-astra': { provider: 'openai', id: 'gpt-6-astra', label: 'GPT-6 Astra', ctx: 1050000, cost: '$10/$50', vision: true, kind: 'openai' },
+    'gpt-6-luna': { provider: 'openai', id: 'gpt-6-luna', label: 'GPT-6 Luna', ctx: 1050000, cost: '$0.1/$0.5', vision: true, kind: 'openai' },
+    'gpt-6-sol': { provider: 'openai', id: 'gpt-6-sol', label: 'GPT-6 Sol', ctx: 1050000, cost: '$2/$10', vision: true, kind: 'openai' },
+    'gpt-6.1-sol': { provider: 'openai', id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', ctx: 1050000, cost: '$2/$10', vision: true, kind: 'openai' },
+    'gpt-6.2-astra': { provider: 'openai', id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', ctx: 1050000, cost: '$8/$40', vision: true, kind: 'openai' },
+    'gpt-6.2-sol': { provider: 'openai', id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', ctx: 1050000, cost: '$2/$10', vision: true, kind: 'openai' },
+    'gpt-6.3-astra': { provider: 'openai', id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', ctx: 1050000, cost: '$8/$40', vision: true, kind: 'openai' },
+    // anthropic
+    'claude-fable-5': { provider: 'anthropic', id: 'claude-fable-5', label: 'Claude Fable 5', ctx: 1000000, cost: '$10/$50', vision: true, kind: 'anthropic' },
+    'claude-fable-5-1': { provider: 'anthropic', id: 'claude-fable-5-1', label: 'Claude Fable 5.1', ctx: 1000000, cost: '$10/$50', vision: true, kind: 'anthropic' },
+    'claude-fable-5-2': { provider: 'anthropic', id: 'claude-fable-5-2', label: 'Claude Fable 5.2', ctx: 1000000, cost: '$8/$40', vision: true, kind: 'anthropic' },
+    'claude-haiku-4-5': { provider: 'anthropic', id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', ctx: 200000, cost: '$1/$5', vision: true, kind: 'anthropic' },
+    'claude-haiku-5-5': { provider: 'anthropic', id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', ctx: 1000000, cost: '$0.1/$0.5', vision: true, kind: 'anthropic' },
+    'claude-opus-4-5': { provider: 'anthropic', id: 'claude-opus-4-5', label: 'Claude Opus 4.5', ctx: 200000, cost: '$5/$25', vision: true, kind: 'anthropic' },
+    'claude-opus-4-6': { provider: 'anthropic', id: 'claude-opus-4-6', label: 'Claude Opus 4.6', ctx: 1000000, cost: '$5/$25', vision: true, kind: 'anthropic' },
+    'claude-opus-4-7': { provider: 'anthropic', id: 'claude-opus-4-7', label: 'Claude Opus 4.7', ctx: 1000000, cost: '$5/$25', vision: true, kind: 'anthropic' },
+    'claude-opus-4-8': { provider: 'anthropic', id: 'claude-opus-4-8', label: 'Claude Opus 4.8', ctx: 1000000, cost: '$5/$25', vision: true, kind: 'anthropic' },
+    'claude-opus-5': { provider: 'anthropic', id: 'claude-opus-5', label: 'Claude Opus 5', ctx: 1000000, cost: '$5/$25', vision: true, kind: 'anthropic' },
+    'claude-opus-5-5': { provider: 'anthropic', id: 'claude-opus-5-5', label: 'Claude Opus 5.5', ctx: 1000000, cost: '$4/$20', vision: true, kind: 'anthropic' },
+    'claude-opus-5-6': { provider: 'anthropic', id: 'claude-opus-5-6', label: 'Claude Opus 5.6', ctx: 1000000, cost: '$4/$20', vision: true, kind: 'anthropic' },
+    'claude-sonnet-4-6': { provider: 'anthropic', id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', ctx: 1000000, cost: '$3/$15', vision: true, kind: 'anthropic' },
+    'claude-sonnet-5': { provider: 'anthropic', id: 'claude-sonnet-5', label: 'Claude Sonnet 5', ctx: 1000000, cost: '$2/$10', vision: true, kind: 'anthropic' },
+    'claude-sonnet-5-5': { provider: 'anthropic', id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', ctx: 1000000, cost: '$2/$10', vision: true, kind: 'anthropic' },
+    'claude-sonnet-5-6': { provider: 'anthropic', id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6', ctx: 1000000, cost: '$2/$10', vision: true, kind: 'anthropic' },
+    // google
+    'gemini-3.5-flash': { provider: 'google', id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', ctx: 1048576, cost: '$1.5/$9', vision: true, kind: 'google' },
+    'gemini-3.5-flash-lite': { provider: 'google', id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', ctx: 1048576, cost: '$0.3/$2.5', vision: true, kind: 'google' },
+    'gemini-3.6-flash': { provider: 'google', id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', ctx: 1048576, cost: '$0.75/$3.75', vision: true, kind: 'google' },
+    'gemini-3.7-flash': { provider: 'google', id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash', ctx: 1048576, cost: '$0.75/$3.75', vision: true, kind: 'google' },
+    'gemini-3.8-flash': { provider: 'google', id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', ctx: 1048576, cost: '$0.75/$3.75', vision: true, kind: 'google' },
+    'gemini-4-carbon': { provider: 'google', id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', ctx: 1048576, cost: '$4/$20', vision: true, kind: 'google' },
+    'gemini-4-hydrogen': { provider: 'google', id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', ctx: 1048576, cost: '$1.5/$7.5', vision: true, kind: 'google' },
+    'gemini-4-neon': { provider: 'google', id: 'gemini-4-neon', label: 'Gemini 4 Neon', ctx: 1048576, cost: '$3/$15', vision: true, kind: 'google' },
+    'gemini-helium': { provider: 'google', id: 'gemini-helium', label: 'Gemini Helium', ctx: 1048576, cost: '$1.5/$7.5', vision: true, kind: 'google' },
+    // xai
+    'grok-4.5': { provider: 'xai', id: 'grok-4.5', label: 'Grok 4.5', ctx: 500000, cost: '$2/$6', vision: true, kind: 'xai' },
+    'grok-4.6': { provider: 'xai', id: 'grok-4.6', label: 'Grok 4.6', ctx: 500000, cost: '$2/$6', vision: true, kind: 'xai' },
+    'grok-4.7': { provider: 'xai', id: 'grok-4.7', label: 'Grok 4.7', ctx: 500000, cost: '$2/$6', vision: true, kind: 'xai' },
+    'grok-build-0.1': { provider: 'xai', id: 'grok-build-0.1', label: 'Grok Build 0.1', ctx: 256000, cost: '$1/$2', vision: true, kind: 'xai' },
+    // deepseek
+    'deepseek-v4.1-flash-free': { provider: 'deepseek', id: 'deepseek-v4.1-flash-free', label: 'DeepSeek V4.1 Flash 1214 Free', ctx: 200000, vision: true, kind: 'zen-free', free: true },
+    'deepseek-v4-pro': { provider: 'deepseek', id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', ctx: 1000000, cost: '$1.74/$3.48', vision: false, kind: 'deepseek', api: 'deepseek-v4-pro' },
+    'deepseek-v4.1-flash': { provider: 'deepseek', id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash 1214', ctx: 1000000, cost: '$0.12/$0.48', vision: true, kind: 'deepseek', api: 'deepseek-flash' },
+    'deepseek-v4.1-flash-fast': { provider: 'deepseek', id: 'deepseek-v4.1-flash-fast', label: 'DeepSeek V4.1 Flash 1214 Fast', ctx: 1000000, cost: '$0.6/$2.4', vision: true, kind: 'zen' },
+    'deepseek-v4.1-flash-ultra-fast': { provider: 'deepseek', id: 'deepseek-v4.1-flash-ultra-fast', label: 'DeepSeek V4.1 Flash 1214 Ultra Fast', ctx: 1000000, cost: '$1.2/$4.8', vision: true, kind: 'zen' },
+    // opencode
+    'big-pickle': { provider: 'opencode', id: 'big-pickle', label: 'Big Pickle', ctx: 200000, vision: false, kind: 'zen-free', free: true },
+    'iceman-free': { provider: 'opencode', id: 'iceman-free', label: 'Iceman Free', ctx: 262144, vision: false, kind: 'zen-free', free: true },
+    // qwen
+    'qwen3.5-plus': { provider: 'qwen', id: 'qwen3.5-plus', label: 'Qwen3.5 Plus', ctx: 262144, cost: '$0.2/$1.2', vision: true, kind: 'zen' },
+    'qwen3.6-plus': { provider: 'qwen', id: 'qwen3.6-plus', label: 'Qwen3.6 Plus', ctx: 262144, cost: '$0.5/$3', vision: true, kind: 'zen' },
+    'qwen3.8-flash': { provider: 'qwen', id: 'qwen3.8-flash', label: 'Qwen3.8 Flash', ctx: 1000000, cost: '$0.15/$0.47', vision: true, kind: 'zen' },
+    'qwen3.8-max': { provider: 'qwen', id: 'qwen3.8-max', label: 'Qwen3.8 Max', ctx: 262144, cost: '$2/$6', vision: true, kind: 'zen' },
+    'qwen3.8-omni-flash': { provider: 'qwen', id: 'qwen3.8-omni-flash', label: 'Qwen3.8 Omni Flash', ctx: 1000000, cost: '$0.113/$0.382', vision: true, kind: 'zen' },
+    // zai
+    'glm-5.3': { provider: 'zai', id: 'glm-5.3', label: 'GLM-5.3', ctx: 1000000, cost: '$0.56/$1.76', vision: false, kind: 'zen' },
+    'glm-5.3-fast': { provider: 'zai', id: 'glm-5.3-fast', label: 'GLM-5.3 Fast', ctx: 1000000, cost: '$2.8/$8.8', vision: false, kind: 'zen' },
+    'glm-5.3-flash': { provider: 'zai', id: 'glm-5.3-flash', label: 'GLM-5.3-Flash', ctx: 1000000, cost: '$0.15/$0.5', vision: true, kind: 'zen' },
+    // moonshot
+    'kimi-k3': { provider: 'moonshot', id: 'kimi-k3', label: 'Kimi K3', ctx: 1048576, cost: '$3/$15', vision: true, kind: 'zen' },
+    'kimi-k3.1-pro': { provider: 'moonshot', id: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro', ctx: 1048576, cost: '$2/$10', vision: true, kind: 'zen' },
+    'kimi-k3.1-pro-fast': { provider: 'moonshot', id: 'kimi-k3.1-pro-fast', label: 'Kimi K3.1 Pro Fast', ctx: 1048576, cost: '$4/$20', vision: true, kind: 'zen' },
+    // minimax
+    'minimax-m3.1-flash': { provider: 'minimax', id: 'minimax-m3.1-flash', label: 'MiniMax M3.1 Flash', ctx: 1000000, cost: '$0.15/$0.6', vision: true, kind: 'zen' },
+    'minimax-m2.5': { provider: 'minimax', id: 'minimax-m2.5', label: 'MiniMax-M2.5', ctx: 204800, cost: '$0.3/$1.2', vision: false, kind: 'zen' },
+    'minimax-m2.7': { provider: 'minimax', id: 'minimax-m2.7', label: 'MiniMax-M2.7', ctx: 204800, cost: '$0.3/$1.2', vision: false, kind: 'zen' },
+    'minimax-m3': { provider: 'minimax', id: 'minimax-m3', label: 'MiniMax-M3', ctx: 512000, cost: '$0.3/$1.2', vision: true, kind: 'zen' },
+    // mistral
+    'mistral-large-4': { provider: 'mistral', id: 'mistral-large-4', label: 'Mistral Large 4', ctx: 524288, cost: '$0.68/$2.09', vision: true, kind: 'zen' },
+    // meta
+    'muse-ember-1.1-free': { provider: 'meta', id: 'muse-ember-1.1-free', label: 'Muse Ember 1.1 Free', ctx: 1048576, vision: true, kind: 'zen-free', free: true },
+    'muse-ember-1.0': { provider: 'meta', id: 'muse-ember-1.0', label: 'Muse Ember 1.0', ctx: 1048576, cost: '$0.1/$0.5', vision: true, kind: 'zen' },
+    'muse-ember-1.1': { provider: 'meta', id: 'muse-ember-1.1', label: 'Muse Ember 1.1', ctx: 1048576, cost: '$0.07/$0.35', vision: true, kind: 'zen' },
+    'muse-spark-1.2': { provider: 'meta', id: 'muse-spark-1.2', label: 'Muse Spark 1.2', ctx: 1048576, cost: '$1.25/$4.25', vision: true, kind: 'zen' },
+    'muse-spark-1.3': { provider: 'meta', id: 'muse-spark-1.3', label: 'Muse Spark 1.3', ctx: 1048576, cost: '$1.25/$4.25', vision: true, kind: 'zen' },
+    'muse-wonder-1.0': { provider: 'meta', id: 'muse-wonder-1.0', label: 'Muse Wonder', ctx: 1048576, cost: '$4/$20', vision: true, kind: 'zen' },
+    // nvidia
+    'nemotron-3.5-lightning-free': { provider: 'nvidia', id: 'nemotron-3.5-lightning-free', label: 'Nemotron 3.5 Lightning Free', ctx: 262144, vision: false, kind: 'zen-free', free: true },
+    'nemotron-3.5-super-vl-free': { provider: 'nvidia', id: 'nemotron-3.5-super-vl-free', label: 'Nemotron 3.5 Super VL Free', ctx: 1048576, vision: false, kind: 'zen-free', free: true },
+    'nemotron-3.5-super-vl': { provider: 'nvidia', id: 'nemotron-3.5-super-vl', label: 'Nemotron 3.5 Super VL', ctx: 262144, cost: '$0.15/$0.5', vision: true, kind: 'zen' },
+    // tencent
+    'hy4-flash-free': { provider: 'tencent', id: 'hy4-flash-free', label: 'Hy4.1 flash Free', ctx: 1048576, vision: true, kind: 'zen-free', free: true },
+    'hy4': { provider: 'tencent', id: 'hy4', label: 'Hy4', ctx: 1048576, cost: '$0.834/$2.501', vision: true, kind: 'zen' },
+    // xiaomi
+    'mimo-v2.6-flash-free': { provider: 'xiaomi', id: 'mimo-v2.6-flash-free', label: 'MiMo-V2.6-Flash Free', ctx: 200000, vision: true, kind: 'zen-free', free: true },
+    // amazon
+    'amazon-ergo-1.0': { provider: 'amazon', id: 'amazon-ergo-1.0', label: 'Amazon Ergo 1.0', ctx: 1048576, cost: '$1.1/$3.3', vision: false, kind: 'zen' },
+    // recursive
+    'flint-v1.1-free': { provider: 'recursive', id: 'flint-v1.1-free', label: 'Flint 1.1 Free', ctx: 262144, vision: false, kind: 'zen-free', free: true },
+    // pollinations free (live probe 2026-12-27: openai-fast answered as Nemotron 3.5 Lightning 30B)
+    'openai-fast': { provider: 'pollinations', id: 'openai-fast', label: 'Nemotron 3.5 Lightning (free)', ctx: 0, vision: false, kind: 'free', served: 'accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b', free: true },
+    // llm7 turbo tier - the 3 keyless models from https://api.llm7.io/v1/models (exact ids)
+    'gpt-oss:20b': { provider: 'llm7', id: 'gpt-oss:20b', label: 'GPT-OSS 20B (LLM7 free)', ctx: 128000, vision: false, kind: 'llm7', free: true },
+    'gemma4:31b': { provider: 'llm7', id: 'gemma4:31b', label: 'Gemma 4 31B (LLM7 free)', ctx: 256000, vision: true, kind: 'llm7', free: true },
+    'mistral-Nemo-Instruct-2407': { provider: 'llm7', id: 'mistral-Nemo-Instruct-2407', label: 'Mistral Nemo Instruct (LLM7 free)', ctx: 128000, vision: false, kind: 'llm7', free: true },
     // custom endpoint from Engine
-    'custom': { provider: 'custom', id: 'custom', label: 'Custom API', ctx: 0, free: false, kind: 'custom', sub: 'OpenAI-compatible endpoint from Engine' }
+    'custom': { provider: 'custom', id: 'custom', label: 'Custom API', ctx: 0, vision: true, kind: 'custom', sub: 'OpenAI-compatible endpoint from Engine' }
   };
+
+  // v2.7 saved-state aliases -> v2.8 real catalog ids. The removed fake "free ChatGPT" aliases land on
+  // the one real keyless text model (Pollinations openai-fast = Nemotron 3.5 Lightning); legacy
+  // Claude/DeepSeek shorthands land on the concrete model they were pinned to.
+  var MODEL_ALIASES = {
+    'chatgpt-free': 'openai-fast', 'gpt-free': 'openai-fast', 'gpt-openai': 'openai-fast',
+    'gpt-oss': 'openai-fast', 'gpt-oss-20b': 'openai-fast', 'gpt-reasoning': 'openai-fast',
+    'claude-opus': 'claude-opus-5-6', 'claude-sonnet': 'claude-sonnet-5-5', 'claude-haiku': 'claude-haiku-5-5',
+    'deepseek-flash': 'deepseek-v4.1-flash',
+    // v2.7 ids no longer in the live Zen list -> closest real current id
+    'gpt-6.1-terra': 'gpt-5.6-terra', 'gpt-reserve': 'gpt-6.3-astra'
+  };
+
+  // Picker grouping (label + order). Every entry in MODELS carries provider: one of these keys.
+  var PROVIDER_LABELS = {
+    openai: 'ChatGPT \u00b7 OpenAI', anthropic: 'Claude \u00b7 Anthropic', google: 'Gemini \u00b7 Google',
+    xai: 'Grok \u00b7 xAI', deepseek: 'DeepSeek', pollinations: 'Nemotron \u00b7 Pollinations (free)',
+    llm7: 'LLM7 (free tier)', opencode: 'OpenCode (free)', qwen: 'Qwen \u00b7 Alibaba', zai: 'GLM \u00b7 Z.ai',
+    moonshot: 'Kimi \u00b7 Moonshot', minimax: 'MiniMax', mistral: 'Mistral', meta: 'Muse \u00b7 Meta',
+    nvidia: 'Nemotron \u00b7 NVIDIA', tencent: 'Hy \u00b7 Tencent', xiaomi: 'MiMo \u00b7 Xiaomi',
+    amazon: 'Amazon', recursive: 'Flint \u00b7 Recursive', custom: 'Custom'
+  };
+  var PROVIDER_ORDER = ['openai', 'anthropic', 'google', 'xai', 'deepseek', 'pollinations', 'llm7', 'opencode',
+    'qwen', 'zai', 'moonshot', 'minimax', 'mistral', 'meta', 'nvidia', 'tencent', 'xiaomi', 'amazon', 'recursive', 'custom'];
+  var DEFAULT_MODEL = 'openai-fast';
 
   // ------------------------------------------------------------------ utils
   function esc(s) {
@@ -269,10 +398,11 @@
       v: 1,
       chats: [],
       activeChatId: null,
-      model: 'gpt-free',
+      model: DEFAULT_MODEL,
       settings: {
-        anthropicKey: '', deepseekKey: '', customBase: '', customKey: '', customModel: '', freeModel: 'openai-fast', videoSeconds: VIDEO_DEFAULT_SECONDS,
-        pollinationsKey: '', bridgeBase: '', bridgeCode: '', zenKey: '', theme: 'dark'
+        anthropicKey: '', openaiKey: '', geminiKey: '', xaiKey: '', deepseekKey: '', zenKey: '',
+        customBase: '', customKey: '', customModel: '',
+        pollinationsKey: '', bridgeBase: '', bridgeCode: '', videoSeconds: VIDEO_DEFAULT_SECONDS, theme: 'dark'
       }
     };
   }
@@ -312,10 +442,10 @@
     var s = d;
     if (Array.isArray(raw.chats)) s.chats = raw.chats;
     if (typeof raw.activeChatId === 'string') s.activeChatId = raw.activeChatId;
-    var rawModel = raw.model === 'chatgpt-free' ? 'gpt-free' : raw.model;
+    var rawModel = MODEL_ALIASES[raw.model] || raw.model;
     if (rawModel && MODELS[rawModel]) s.model = rawModel;
     if (raw.settings && typeof raw.settings === 'object') {
-      ['anthropicKey', 'deepseekKey', 'customBase', 'customKey', 'customModel', 'freeModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode', 'zenKey'].forEach(function (k) {
+      ['anthropicKey', 'openaiKey', 'geminiKey', 'xaiKey', 'deepseekKey', 'zenKey', 'customBase', 'customKey', 'customModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode'].forEach(function (k) {
         if (typeof raw.settings[k] === 'string') s.settings[k] = raw.settings[k];
       });
       s.settings.bridgeBase = String(s.settings.bridgeBase || '').trim();
@@ -767,6 +897,38 @@
     return out;
   }
 
+  // Gemini generateContent body from chat history: roles user/model, image data URLs -> inlineData
+  // (camelCase fields per generativelanguage.googleapis.com v1beta), system -> systemInstruction.
+  function toGeminiRequest(history, system) {
+    var contents = [];
+    function push(role, parts) {
+      if (!parts.length) return;
+      if (contents.length && contents[contents.length - 1].role === role) {
+        contents[contents.length - 1].parts = contents[contents.length - 1].parts.concat(parts);
+      } else {
+        contents.push({ role: role, parts: parts });
+      }
+    }
+    for (var i = 0; i < history.length; i++) {
+      var h = history[i] || {};
+      var text = String(h.text || '').trim();
+      if (h.role === 'assistant') { if (text) push('model', [{ text: text }]); continue; }
+      var imgs = Array.isArray(h.images) ? h.images : [];
+      var parts = [{ text: text || 'Look at the attached image.' }];
+      for (var k = 0; k < imgs.length; k++) {
+        var dp = dataUrlParts(imgs[k] && imgs[k].url);
+        if (dp) parts.push({ inlineData: { mimeType: dp.media_type, data: dp.data } });
+      }
+      if (!text && parts.length === 1 && !imgs.length) continue;
+      push('user', parts);
+    }
+    while (contents.length && contents[0].role !== 'user') contents.shift();
+    if (!contents.length) contents.push({ role: 'user', parts: [{ text: '(continue)' }] });
+    var body = { contents: contents, generationConfig: { maxOutputTokens: 8192 } };
+    if (system) body.systemInstruction = { parts: [{ text: String(system) }] };
+    return body;
+  }
+
   // ------------------------------------------------------------------ streaming
   function throwIfAborted(signal) {
     if (signal && signal.aborted) { var e = new Error('Aborted'); e.name = 'AbortError'; throw e; }
@@ -1026,6 +1188,80 @@
     filt.flush();
   }
 
+  // Gemini stream: SSE lines of {candidates:[{content:{parts:[{text}|{thought:true,text}]}}]},
+  // or a plain JSON array when the endpoint answers without alt=sse. Thought parts are dropped.
+  function geminiChunkText(j) {
+    if (!j || typeof j !== 'object') return '';
+    if (j.error) throw new Error(String(j.error.message || JSON.stringify(j.error)));
+    var out = '';
+    var cands = Array.isArray(j.candidates) ? j.candidates : [];
+    for (var c = 0; c < cands.length; c++) {
+      var parts = (cands[c] && cands[c].content && cands[c].content.parts) || [];
+      for (var p = 0; p < parts.length; p++) {
+        var part = parts[p];
+        if (!part || part.thought || typeof part.text !== 'string') continue;
+        out += part.text;
+      }
+    }
+    return out;
+  }
+  async function consumeGeminiStream(res, onDelta, signal) {
+    var filt = createThinkFilter(onDelta);
+    var emit = function (t) { if (t) filt.push(t); };
+    var take = function (obj) {
+      var items = Array.isArray(obj) ? obj : [obj];
+      for (var i = 0; i < items.length; i++) { var t = geminiChunkText(items[i]); if (t) emit(t); }
+    };
+    var ctype = String(res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '').toLowerCase();
+    if (ctype.indexOf('application/json') >= 0 && ctype.indexOf('event-stream') < 0) {
+      take(await res.json());
+      filt.flush();
+      return;
+    }
+    if (!res.body || !res.body.getReader) {
+      var text = await res.text();
+      var parsed = null;
+      try { parsed = JSON.parse(text); } catch (e) {}
+      if (parsed) { take(parsed); filt.flush(); return; }
+      var lines0 = text.split('\n');
+      for (var a = 0; a < lines0.length; a++) {
+        var l0 = lines0[a].trim();
+        if (l0.indexOf('data:') !== 0) continue;
+        var pl0 = l0.slice(5).trim();
+        if (!pl0 || pl0 === '[DONE]') continue;
+        try { take(JSON.parse(pl0)); } catch (e) {}
+      }
+      filt.flush();
+      return;
+    }
+    var reader = res.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    var handleLine = function (line) {
+      var t = line.trim();
+      if (t.indexOf('data:') !== 0) return;
+      var payload = t.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      var obj;
+      try { obj = JSON.parse(payload); } catch (e) { return; }
+      take(obj);
+    };
+    while (true) {
+      throwIfAborted(signal);
+      var step = await reader.read();
+      if (step.done) break;
+      buf += dec.decode(step.value, { stream: true });
+      var idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        var ln = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        handleLine(ln);
+      }
+    }
+    if (buf.trim()) handleLine(buf);
+    filt.flush();
+  }
+
   // ---- v2.7 native HTTP bridge (OciNative.httpStart) ----
   // WebView fetch() is subject to CORS: opencode.ai/zen answers OPTIONS with 404, so on-device
   // Zen/Anthropic/DeepSeek/Custom requests died with "Failed to fetch". The Android side runs the
@@ -1259,305 +1495,229 @@
     return isFinite(n) && n > 0 ? n : 0;
   }
 
-  // Backup free engine: LLM7.io (keyless OpenAI-compatible, free hourly token allowance per IP).
-  // Tried when the Pollinations free pool is rate-limited / unreachable on the current network.
-  async function callLlm7(opts) {
-    var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), LLM7_CHAR_LIMIT);
-    var wantsVision = historyHasImages(opts.messages);
-    var vModels = (opts.visionModels && opts.visionModels.length ? opts.visionModels : LLM7_VISION_MODELS).filter(Boolean);
-    var order = wantsVision && vModels.length ? vModels : LLM7_MODELS;
-    var lastErr = null;
-    for (var i = 0; i < order.length; i++) {
-      throwIfAborted(opts.signal);
-      var model = order[i];
-      var got = false;
-      var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
-      var res;
-      try {
-        res = await apiFetch(LLM7_ENDPOINT, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: model, messages: msgs, stream: true }),
-          cache: 'no-store'
-        }, opts.signal, opts.timeoutMs || 110000);
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        throw new Error('LLM7 network error: ' + (e && e.message ? e.message : e));
-      }
-      if (res.ok) {
-        try {
-          await consumeOpenAiStream(res, emit, opts.signal);
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
-          if (got) throw e;
-          lastErr = new Error('LLM7 stream: ' + shortErr(e));
-          continue;
-        }
-        if (!got) { lastErr = new Error('LLM7 ' + model + ': empty reply'); continue; }
-        return model;
-      }
+  // Shared OpenAI-compatible POST + SSE consumption for the vendor APIs (OpenAI, xAI, DeepSeek)
+  // and the keyless free endpoints (LLM7, Pollinations). Only the exact id in `model` is sent;
+  // errors carry vendor + status and throw - nothing here picks another model.
+  async function postOpenAiCompatible(opts) {
+    var body = JSON.stringify({ model: opts.model, messages: opts.messages, stream: true });
+    var res;
+    try {
+      res = await apiFetch(opts.endpoint, {
+        method: 'POST',
+        headers: opts.headers,
+        body: body,
+        cache: 'no-store'
+      }, opts.signal, opts.timeoutMs || 120000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new Error(opts.label + ' unreachable: ' + (e && e.message ? e.message : e));
+    }
+    if (!res.ok) {
       var info = await readErrorBody(res);
-      lastErr = new Error('LLM7 ' + res.status + ': ' + info.message);
-      if (res.status === 400 || res.status === 404 || info.code === 'model_unavailable') continue;
-      throw lastErr;
+      var err = new Error(opts.label + ' ' + res.status + ': ' + info.message);
+      err.status = res.status;
+      err.code = info.code || '';
+      throw err;
     }
-    throw (lastErr || new Error('LLM7: no usable model'));
+    var got = false;
+    var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
+    try {
+      await consumeOpenAiStream(res, emit, opts.signal);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      if (got) throw e;
+      throw new Error(opts.label + ' stream: ' + shortErr(e));
+    }
+    if (!got) throw new Error(opts.label + ' ' + opts.model + ': empty reply');
+    return { model: opts.model, provider: opts.label };
   }
 
+  // LLM7.io turbo tier - the 3 keyless models from api.llm7.io. Exact id, no retry under another id.
+  async function callLlm7(opts) {
+    var model = String(opts.model || '').trim();
+    if (!model) throw new Error('LLM7: no model selected');
+    var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), LLM7_CHAR_LIMIT);
+    return await postOpenAiCompatible({
+      endpoint: LLM7_ENDPOINT, headers: { 'content-type': 'application/json' },
+      label: 'LLM7', model: model, messages: msgs, onDelta: opts.onDelta, signal: opts.signal,
+      timeoutMs: opts.timeoutMs || 110000
+    });
+  }
+
+  // Pollinations text free: the one live-probed keyless text route (openai-fast, served by
+  // Nemotron 3.5 Lightning 30B). Exact alias only; 402/429 records the per-IP free-limit cooldown
+  // (1 request / 45 s) and throws so the chat shows the wait instead of switching to another model.
   async function callFree(opts) {
+    var model = String(opts.model || 'openai-fast');
     var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), FREE_CHAR_LIMIT);
-    var hasImgs = historyHasImages(opts.messages);
-    // pool: alias candidates from the model catalog (e.g. ['openai','openai-fast']); default freeModel.
-    var poolModels = (Array.isArray(opts.models) && opts.models.length ? opts.models : [opts.model || state.settings.freeModel || 'openai-fast']).filter(Boolean);
-    if (!poolModels.length) poolModels = ['openai-fast'];
-    var modelIdx = 0;
-    var freeModel = poolModels[0];
-    var waits = 0;
-    var backupTries = 0;
-    var limitWait = 0;
-    var lastErr = 'no attempt';
-    // While the free pool is inside its per-network 45 s window (recorded after a 402), go straight
-    // to the backup engine so back-to-back messages still answer instantly.
-    if (Date.now() < freeCooldownUntil) {
-      if (opts.setStatus) opts.setStatus('Free pool cooling - using backup engine…');
-      var preGot = false;
-      try {
-        var preModel = await callLlm7({
-          system: opts.system, messages: opts.messages, signal: opts.signal, timeoutMs: opts.timeoutMs,
-          visionModels: hasImgs ? LLM7_VISION_MODELS : null,
-          onDelta: function (t) { if (t) { preGot = true; if (opts.onDelta) opts.onDelta(t); } }
-        });
-        return { provider: 'llm7', model: preModel };
-      } catch (e0) {
-        if (e0 && e0.name === 'AbortError') throw e0;
-        if (preGot) throw e0;
-        lastErr = 'backup: ' + shortErr(e0);
-      }
+    var remain = Math.ceil((freeCooldownUntil - Date.now()) / 1000);
+    if (remain > 0) {
+      var ce = new Error('rate-limited - retry in ' + remain + 's');
+      ce.status = 429; ce.cooldown = remain;
+      throw ce;
     }
-    for (var attempt = 0; attempt < 9; attempt++) {
-      throwIfAborted(opts.signal);
-      freeModel = poolModels[Math.min(modelIdx, poolModels.length - 1)];
-      var payload = JSON.stringify({ model: freeModel, messages: msgs, stream: true });
-      var got = false;
-      var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
-      var res = null;
-      var netErr = null;
-      try {
-        res = await apiFetch(FREE_ENDPOINT, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: payload,
-          cache: 'no-store'
-        }, opts.signal, opts.timeoutMs || 110000);
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        netErr = 'network error: ' + (e && e.message ? e.message : e);
+    try {
+      var r = await postOpenAiCompatible({
+        endpoint: FREE_ENDPOINT, headers: { 'content-type': 'application/json' },
+        label: 'Pollinations free', model: model, messages: msgs, onDelta: opts.onDelta, signal: opts.signal,
+        timeoutMs: opts.timeoutMs || 110000
+      });
+      freeCooldownUntil = 0;
+      return r;
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      if (e && (e.status === 402 || e.status === 429 || e.code === 'FREE_LIMIT' || /free limit|rate limit|too many requests/i.test(String(e.message || '')))) {
+        var hint = waitHint(e.message) || 45;
+        freeCooldownUntil = Math.max(freeCooldownUntil, Date.now() + hint * 1000);
+        var le = new Error('rate-limited - retry in ' + hint + 's (' + shortErr(e) + ')');
+        le.status = e.status || 429; le.cooldown = hint;
+        throw le;
       }
-      if (!netErr && res && res.ok) {
-        try {
-          await consumeOpenAiStream(res, emit, opts.signal);
-          if (got) { freeCooldownUntil = 0; return { provider: 'pollinations', model: freeModel }; }
-          lastErr = 'free pool returned an empty reply';
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
-          if (got) throw e;
-          lastErr = 'free pool stream: ' + shortErr(e);
-        }
-      } else if (netErr) {
-        lastErr = 'free pool ' + netErr;
-      } else {
-        var info = await readErrorBody(res);
-        lastErr = 'free pool ' + res.status + ': ' + info.message;
-        // Unknown alias/model on Pollinations -> try the next pool candidate (openai-fast) first.
-        if ((res.status === 400 || res.status === 404) && modelIdx < poolModels.length - 1) {
-          modelIdx++;
-          continue;
-        }
-        var isLimit = res.status === 402 || res.status === 429 || info.code === 'FREE_LIMIT' || /free limit|rate limit|too many requests/i.test(info.message);
-        if (isLimit) {
-          var hint = waitHint(info.message);
-          if (hint) {
-            limitWait = limitWait ? Math.min(limitWait, hint) : hint;
-            freeCooldownUntil = Math.max(freeCooldownUntil, Date.now() + hint * 1000);
-          }
-          lastErr = 'free pool ' + res.status + ': ' + info.message;
-        } else if (res.status >= 500 && attempt < 3) {
-          if (opts.setStatus) opts.setStatus('Free pool warmed up - retrying…');
-          await sleep(1200 * (attempt + 1));
-          continue;
-        }
-      }
-      // Vision attempt: the free pool often rejects image parts. Give the backup engine's
-      // vision models one pass (no cooldown sleeps); streamReply then retries text-only.
-      if (hasImgs) {
-        if (opts.setStatus) opts.setStatus('Image attached - trying the vision route…');
-        try {
-          var vm = await callLlm7({
-            system: opts.system, messages: opts.messages, onDelta: opts.onDelta, setStatus: opts.setStatus,
-            signal: opts.signal, timeoutMs: opts.timeoutMs, visionModels: LLM7_VISION_MODELS
-          });
-          return { provider: 'llm7', model: vm };
-        } catch (ev2) {
-          if (ev2 && ev2.name === 'AbortError') throw ev2;
-          throw new Error(lastErr + ' | vision backup: ' + shortErr(ev2));
-        }
-      }
-      // Primary failed before any token streamed -> try the backup engine before waiting.
-      if (backupTries < 3) {
-        backupTries++;
-        if (opts.setStatus) opts.setStatus('Free pool busy - trying backup engine…');
-        var bGot = false;
-        var bEmit = function (t) { if (t) { bGot = true; if (opts.onDelta) opts.onDelta(t); } };
-        try {
-          var bm = await callLlm7({ system: opts.system, messages: opts.messages, onDelta: bEmit, setStatus: opts.setStatus, signal: opts.signal, timeoutMs: opts.timeoutMs });
-          return { provider: 'llm7', model: bm };
-        } catch (e2) {
-          if (e2 && e2.name === 'AbortError') throw e2;
-          if (bGot) throw e2;
-          lastErr += ' | backup: ' + shortErr(e2);
-          var bh = waitHint(e2 && e2.message);
-          if (bh) limitWait = limitWait ? Math.min(limitWait, bh) : bh;
-        }
-      }
-      if (limitWait && waits < 2) {
-        waits++;
-        var waitSec = Math.min(75, Math.max(limitWait, 5)) + 1;
-        if (opts.setStatus) opts.setStatus('Free pool cooling down - retrying in ' + waitSec + 's…');
-        await sleep(waitSec * 1000);
-        limitWait = 0;
-        continue;
-      }
-      if (netErr && attempt < 2) {
-        if (opts.setStatus) opts.setStatus('Network hiccup - retrying…');
-        await sleep(900 * (attempt + 1));
-        continue;
-      }
-      throw new Error(lastErr);
+      throw e;
     }
-    throw new Error(lastErr);
   }
 
+  // OpenAI direct - api.openai.com chat completions, exact catalog id (gpt-5.4, gpt-6.3-astra, ...).
+  async function callOpenAi(opts) {
+    return await postOpenAiCompatible({
+      endpoint: OPENAI_ENDPOINT,
+      headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + opts.key },
+      label: 'OpenAI', model: String(opts.model || ''),
+      messages: buildOpenAiMessages(opts.messages, opts.system),
+      onDelta: opts.onDelta, signal: opts.signal, timeoutMs: opts.timeoutMs || 120000
+    });
+  }
+
+  // xAI Grok direct - api.x.ai chat completions, exact catalog id (grok-4.7, grok-build-0.1, ...).
+  async function callXai(opts) {
+    return await postOpenAiCompatible({
+      endpoint: XAI_ENDPOINT,
+      headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + opts.key },
+      label: 'xAI', model: String(opts.model || ''),
+      messages: buildOpenAiMessages(opts.messages, opts.system),
+      onDelta: opts.onDelta, signal: opts.signal, timeoutMs: opts.timeoutMs || 120000
+    });
+  }
+
+  // DeepSeek direct - api.deepseek.com, exact DeepSeek API name (deepseek-flash / deepseek-v4-pro).
+  async function callDeepSeek(opts) {
+    return await postOpenAiCompatible({
+      endpoint: DEEPSEEK_ENDPOINT,
+      headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + opts.key },
+      label: 'DeepSeek', model: String(opts.model || ''),
+      messages: buildOpenAiMessages(opts.messages, opts.system),
+      onDelta: opts.onDelta, signal: opts.signal, timeoutMs: opts.timeoutMs || 120000
+    });
+  }
+
+  // Anthropic direct - POST /v1/messages, exact Claude id (claude-opus-5-6, ...). Single model:
+  // any 400/401/404/429/5xx throws that model's error; no other Claude id is tried.
   async function callClaude(opts) {
+    var model = String(opts.model || '').trim();
+    if (!model) throw new Error('Anthropic: no model selected');
     var messages = toAnthropicMessages(opts.messages);
-    var cands = (opts.candidates && opts.candidates.length ? opts.candidates : [opts.model]).filter(Boolean);
-    var lastErr = null;
-    for (var i = 0; i < cands.length; i++) {
-      throwIfAborted(opts.signal);
-      var model = cands[i];
-      var body = JSON.stringify({ model: model, max_tokens: 8192, system: opts.system, messages: messages, stream: true });
-      var res;
-      try {
-        res = await apiFetch(ANTHROPIC_ENDPOINT, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-api-key': opts.key,
-            'anthropic-version': '2023-06-01',
-            'anthropic-dangerous-direct-browser-access': 'true'
-          },
-          body: body,
-          cache: 'no-store'
-        }, opts.signal, opts.timeoutMs || 120000);
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        throw new Error('Anthropic unreachable: ' + (e && e.message ? e.message : e));
-      }
-      if (res.ok) {
-        await consumeAnthropicStream(res, opts.onDelta, opts.signal);
-        return { model: model };
-      }
-      var text = '';
-      try { text = await res.text(); } catch (e) {}
-      var j = null;
-      try { j = JSON.parse(text); } catch (e) {}
-      var errType = (j && j.error && j.error.type) || '';
-      var msg = (j && j.error && j.error.message) || text.slice(0, 300) || ('HTTP ' + res.status);
-      lastErr = new Error('Anthropic ' + res.status + ' (' + errType + '): ' + msg);
-      if (res.status === 404 || errType === 'not_found_error') continue;
-      if (res.status === 429 || res.status === 529 || res.status >= 500) {
-        if (i < cands.length - 1) continue;
-        throw lastErr;
-      }
-      throw lastErr;
+    var body = JSON.stringify({ model: model, max_tokens: 8192, system: opts.system, messages: messages, stream: true });
+    var res;
+    try {
+      res = await apiFetch(ANTHROPIC_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': opts.key,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: body,
+        cache: 'no-store'
+      }, opts.signal, opts.timeoutMs || 120000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new Error('Anthropic unreachable: ' + (e && e.message ? e.message : e));
     }
-    throw (lastErr || new Error('Claude: no usable model'));
+    if (!res.ok) {
+      var info = await readErrorBody(res);
+      var err = new Error('Anthropic ' + res.status + ': ' + info.message);
+      err.status = res.status;
+      throw err;
+    }
+    var got = false;
+    var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
+    try {
+      await consumeAnthropicStream(res, emit, opts.signal);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      if (got) throw e;
+      throw new Error('Anthropic stream: ' + shortErr(e));
+    }
+    if (!got) throw new Error('Anthropic ' + model + ': empty reply');
+    return { model: model, provider: 'anthropic' };
   }
 
-  // OpenCode Zen gateway. Free models answer with the keyless "public" bearer; with a Zen API key
-  // saved in Engine the key goes first (unlocks paid ids like ChatGPT 6.3 Astra) and the public
-  // bearer is still tried if the key is rejected for that model. On the phone the request runs
-  // through OciNative.httpStart (no CORS); a failed attempt throws and streamReply drops to the
-  // free pool + LLM7 backup, so the chat always answers.
+  // Google Gemini direct - generativelanguage.googleapis.com streamGenerateContent (SSE), exact id.
+  // v1beta body: contents (user/model) + inlineData images + systemInstruction; key in x-goog-api-key.
+  async function callGemini(opts) {
+    var model = String(opts.model || '').trim();
+    if (!model) throw new Error('Gemini: no model selected');
+    var url = GEMINI_ENDPOINT_BASE + encodeURIComponent(model) + ':streamGenerateContent?alt=sse';
+    var res;
+    try {
+      res = await apiFetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': opts.key },
+        body: JSON.stringify(toGeminiRequest(opts.messages, opts.system)),
+        cache: 'no-store'
+      }, opts.signal, opts.timeoutMs || 120000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new Error('Gemini unreachable: ' + (e && e.message ? e.message : e));
+    }
+    if (!res.ok) {
+      var info = await readErrorBody(res);
+      var err = new Error('Gemini ' + res.status + ': ' + info.message);
+      err.status = res.status;
+      throw err;
+    }
+    var got = false;
+    var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
+    try {
+      await consumeGeminiStream(res, emit, opts.signal);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      if (got) throw e;
+      throw new Error('Gemini stream: ' + shortErr(e));
+    }
+    if (!got) throw new Error('Gemini ' + model + ': empty reply');
+    return { model: model, provider: 'google' };
+  }
+
+  // OpenCode Zen gateway. Exact id only.
+  //  - free Zen models (opts.free=true): keyless "public" bearer; a saved Zen key is tried first,
+  //    then the public bearer if the key was rejected or limited.
+  //  - paid Zen models: the saved Zen key only (the public bearer cannot serve them).
+  // A refused id or rejection throws the Zen status/message for that model - no other id is tried.
   async function callZen(opts) {
     var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), ZEN_CHAR_LIMIT);
-    var cands = (opts.candidates && opts.candidates.length ? opts.candidates : [opts.model]).filter(Boolean);
+    var model = String(opts.model || '').trim();
+    if (!model) throw new Error('Zen: no model selected');
     var zenKey = String((state.settings && state.settings.zenKey) || '').trim();
-    var auths = zenKey ? [zenKey, 'public'] : ['public'];
+    var auths = opts.free ? (zenKey ? [zenKey, 'public'] : ['public']) : (zenKey ? [zenKey] : []);
+    if (!auths.length) throw new Error('needs a Zen API key - add it in Engine');
     var lastErr = null;
-    for (var i = 0; i < cands.length; i++) {
-      var model = cands[i];
-      for (var a = 0; a < auths.length; a++) {
-        throwIfAborted(opts.signal);
-        var got = false;
-        var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
-        var res;
-        try {
-          res = await apiFetch(ZEN_ENDPOINT, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + auths[a] },
-            body: JSON.stringify({ model: model, messages: msgs, stream: true }),
-            cache: 'no-store'
-          }, opts.signal, opts.timeoutMs || 60000);
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
-          throw new Error('Zen unreachable: ' + (e && e.message ? e.message : e));
-        }
-        if (res.ok) {
-          try {
-            await consumeOpenAiStream(res, emit, opts.signal);
-          } catch (e) {
-            if (e && e.name === 'AbortError') throw e;
-            if (got) throw e;
-            lastErr = new Error('Zen stream: ' + shortErr(e));
-            break;
-          }
-          if (!got) { lastErr = new Error('Zen ' + model + ': empty reply'); break; }
-          return { model: model };
-        }
-        var info = await readErrorBody(res);
-        lastErr = new Error('Zen ' + res.status + ': ' + info.message);
-        // Model id not served here: move on to the next candidate model.
-        if (res.status === 400 || res.status === 404 || info.code === 'model_unavailable') break;
-        // A saved key that is rejected/limited for this model still gets the keyless public bearer.
-        if (a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
-        throw lastErr;
-      }
-    }
-    throw (lastErr || new Error('Zen: no usable model'));
-  }
-
-  // DeepSeek direct (OpenAI-compatible). Only called when the user saved a DeepSeek key in Engine;
-  // a rejected key/network error throws and streamReply drops to Zen then the free pool.
-  async function callDeepSeek(opts) {
-    var msgs = buildOpenAiMessages(opts.messages, opts.system);
-    var cands = (opts.candidates && opts.candidates.length ? opts.candidates : [opts.model || 'deepseek-chat']).filter(Boolean);
-    var lastErr = null;
-    for (var i = 0; i < cands.length; i++) {
+    for (var a = 0; a < auths.length; a++) {
       throwIfAborted(opts.signal);
-      var model = cands[i];
       var got = false;
       var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
       var res;
       try {
-        res = await apiFetch(DEEPSEEK_ENDPOINT, {
+        res = await apiFetch(ZEN_ENDPOINT, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + opts.key },
+          headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + auths[a] },
           body: JSON.stringify({ model: model, messages: msgs, stream: true }),
           cache: 'no-store'
-        }, opts.signal, opts.timeoutMs || 120000);
+        }, opts.signal, opts.timeoutMs || 90000);
       } catch (e) {
         if (e && e.name === 'AbortError') throw e;
-        throw new Error('DeepSeek unreachable: ' + (e && e.message ? e.message : e));
+        throw new Error('Zen unreachable: ' + (e && e.message ? e.message : e));
       }
       if (res.ok) {
         try {
@@ -1565,18 +1725,19 @@
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
           if (got) throw e;
-          lastErr = new Error('DeepSeek stream: ' + shortErr(e));
-          continue;
+          throw new Error('Zen stream: ' + shortErr(e));
         }
-        if (!got) { lastErr = new Error('DeepSeek ' + model + ': empty reply'); continue; }
-        return { model: model };
+        if (!got) throw new Error('Zen ' + model + ': empty reply');
+        return { model: model, provider: 'zen' };
       }
       var info = await readErrorBody(res);
-      lastErr = new Error('DeepSeek ' + res.status + ': ' + info.message);
-      if (res.status === 400 || res.status === 404 || info.code === 'model_not_found') continue;
+      lastErr = new Error('Zen ' + res.status + ': ' + info.message);
+      lastErr.status = res.status;
+      lastErr.code = info.code || '';
+      if (opts.free && a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
       throw lastErr;
     }
-    throw (lastErr || new Error('DeepSeek: no usable model'));
+    throw lastErr;
   }
 
   async function callCustom(opts) {
@@ -1599,132 +1760,136 @@
 
   function shortErr(e) { return String(e && e.message ? e.message : e).replace(/\s+/g, ' ').slice(0, 120); }
 
-  // Every model route keeps the keyless ChatGPT free pool as its last unlimited fallback.
-  // ChatGPT entries use their own alias list first; all other routes also end on openai-fast.
-  function freeCandidatesFor(cfg) {
-    var out = [];
-    if (cfg && Array.isArray(cfg.pool) && cfg.pool.length) out = cfg.pool.slice();
-    else out = [state.settings.freeModel || 'openai-fast'];
-    if (out.indexOf('openai-fast') < 0) out.push('openai-fast');
-    return out.filter(function (m, idx, arr) { return m && arr.indexOf(m) === idx; });
-  }
-
+  // v2.8 exact routing. The picked model's own kind decides the endpoint; the exact id is sent;
+  // when a vendor API is not reachable and the operator saved a Zen key, the SAME id is tried via
+  // OpenCode Zen. Nothing falls back to a different model: failure throws a provider/model error
+  // (or the missing-key prompt) that sendMessage shows on the assistant bubble.
   async function streamReply(chat, assistant, opts) {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       throw new Error('No internet on this network - turn on Wi-Fi or mobile data, then tap Retry.');
     }
-    var cfg = MODELS[state.model] || MODELS['gpt-free'];
+    var cfg = MODELS[state.model];
+    if (!cfg) throw new Error('Unknown model "' + state.model + '" - pick a model from the list.');
     var baseHistory = collectHistory(chat, assistant);
     var history = baseHistory;
     var sys = buildSystemPrompt({ wantImage: opts.wantImage, wantVideo: opts.wantVideo });
     var onDelta = function (t) { if (!t) return; assistant.text += t; schedulePendingRender(assistant); };
-    var setStatus = function (s) { assistant.status = s; schedulePendingRender(assistant); };
+    var setStatus = function (st) { assistant.status = st; schedulePendingRender(assistant); };
     assistant.routeNote = '';
     var signal = state.abort ? state.abort.signal : undefined;
+    var s = state.settings || {};
+    var zenKey = String(s.zenKey || '').trim();
 
-    // Free pool (Pollinations keyless -> LLM7 backup): the universal on-phone answer path.
-    async function freeAnswer(reason) {
-      var poolModels = freeCandidatesFor(cfg);
-      assistant.routeNote = 'free pool - ' + poolModels[0] + (reason ? ' (' + reason + ')' : '');
-      var fr = await callFree({ models: poolModels, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-      if (fr && fr.provider === 'llm7') assistant.routeNote = 'backup engine - ' + fr.model + ' (' + (reason || 'free pool was busy') + ')';
-      else if (fr && fr.model) assistant.routeNote = 'free pool - ' + fr.model + (reason ? ' (' + reason + ')' : '');
-    }
     async function resetPartial() { assistant.text = ''; schedulePendingRender(assistant); }
+    function route(provider, model, extra) {
+      assistant.routeNote = provider + ' \u00b7 ' + model + (extra ? ' (' + extra + ')' : '');
+    }
 
     async function runOnce() {
-    if (cfg.kind === 'claude') {
-      var key = String(state.settings.anthropicKey || '').trim();
+      var k = cfg.kind;
+      if (k === 'custom') {
+        var base = String(s.customBase || '').trim();
+        var cmodel = String(s.customModel || '').trim();
+        if (!base || !cmodel) throw new Error('Custom API is not configured - add the Base URL and model in Engine.');
+        setStatus('Asking Custom API \u00b7 ' + cmodel + '.');
+        await callCustom({ base: base, key: s.customKey || '', model: cmodel, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+        route('Custom API', cmodel);
+        return;
+      }
+      if (k === 'free') {
+        setStatus('Asking Pollinations free \u00b7 ' + cfg.id + '.');
+        try {
+          var fr = await callFree({ model: cfg.id, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('Pollinations free', (cfg.served ? fr.model + ' \u2192 ' + cfg.served : fr.model));
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') on Pollinations free: ' + shortErr(e));
+        }
+      }
+      if (k === 'llm7') {
+        setStatus('Asking LLM7 free \u00b7 ' + cfg.id + '.');
+        try {
+          var lr = await callLlm7({ model: cfg.id, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('LLM7 free', lr.model);
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') on LLM7: ' + shortErr(e));
+        }
+      }
+      if (k === 'zen-free') {
+        setStatus('Asking OpenCode Zen free \u00b7 ' + cfg.id + '.');
+        try {
+          var zf = await callZen({ model: cfg.id, free: true, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('OpenCode Zen free', zf.model);
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') on OpenCode Zen free: ' + shortErr(e));
+        }
+      }
+      if (k === 'zen') {
+        if (!zenKey) throw new Error(cfg.label + ' (' + cfg.id + ') needs an OpenCode Zen API key - add it in Engine.');
+        setStatus('Asking OpenCode Zen \u00b7 ' + cfg.id + '.');
+        try {
+          var zp = await callZen({ model: cfg.id, free: false, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('OpenCode Zen', zp.model);
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') via OpenCode Zen: ' + shortErr(e));
+        }
+      }
+      // Direct-first brands: vendor API with the Engine key, then the same id via OpenCode Zen
+      // when a Zen key is saved. DeepSeek's vendor API uses its own name (cfg.api).
+      var table = {
+        openai: { key: 'openaiKey', brand: 'OpenAI', call: callOpenAi },
+        anthropic: { key: 'anthropicKey', brand: 'Anthropic', call: callClaude },
+        google: { key: 'geminiKey', brand: 'Google Gemini', call: callGemini },
+        xai: { key: 'xaiKey', brand: 'xAI', call: callXai },
+        deepseek: { key: 'deepseekKey', brand: 'DeepSeek', call: callDeepSeek }
+      };
+      var d = table[k];
+      if (!d) throw new Error('No route for model kind "' + k + '" (' + cfg.id + ')');
+      var key = String(s[d.key] || '').trim();
+      var directModel = k === 'deepseek' ? (cfg.api || cfg.id) : cfg.id;
+      var directErr = null;
       if (key) {
+        setStatus('Asking ' + d.brand + ' \u00b7 ' + directModel + '.');
         try {
-          var r = await callClaude({ key: key, model: cfg.model, candidates: cfg.candidates, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-          assistant.routeNote = 'Anthropic direct - ' + r.model;
+          var dr = await d.call({ key: key, model: directModel, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal, timeoutMs: 120000 });
+          route(d.brand + ' direct', (dr && dr.model) || directModel);
           return;
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
           await resetPartial();
-          setStatus('Claude API failed - answering via the free pool…');
-          await freeAnswer('Claude API failed: ' + shortErr(e));
-          return;
+          directErr = e;
         }
       }
-      await freeAnswer('no Anthropic key - add one in Engine for direct Claude');
-      return;
-    }
-    if (cfg.kind === 'custom') {
-      var base = String(state.settings.customBase || '').trim();
-      var model = String(state.settings.customModel || '').trim();
-      if (!base || !model) {
-        await freeAnswer('Custom API not configured - add a Base URL and model in Engine for a custom endpoint');
-        return;
-      }
-      try {
-        await callCustom({ base: base, key: state.settings.customKey || '', model: model, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-        assistant.routeNote = 'custom endpoint - ' + model;
-        return;
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        await resetPartial();
-        setStatus('Custom API failed - answering via the free pool…');
-        await freeAnswer('Custom API failed: ' + shortErr(e));
-        return;
-      }
-    }
-    if (cfg.kind === 'zen') {
-      var zc = cfg.zen && cfg.zen.length ? cfg.zen : [cfg.id];
-      try {
-        setStatus('Trying Zen - ' + zc[0] + '…');
-        var zr = await callZen({ candidates: zc, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-        assistant.routeNote = 'Zen - ' + zr.model;
-        return;
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        await resetPartial();
-        setStatus('Zen did not answer - switching to the free pool…');
-        await freeAnswer('Zen failed: ' + shortErr(e));
-        return;
-      }
-    }
-    if (cfg.kind === 'deepseek') {
-      var dkey = String(state.settings.deepseekKey || '').trim();
-      var dsCands = cfg.ds && cfg.ds.length ? cfg.ds : ['deepseek-chat'];
-      var dReason = '';
-      if (dkey) {
+      if (zenKey) {
+        setStatus('Trying ' + cfg.label + ' via OpenCode Zen.');
         try {
-          setStatus('Asking DeepSeek…');
-          var dr = await callDeepSeek({ key: dkey, candidates: dsCands, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-          assistant.routeNote = 'DeepSeek direct - ' + dr.model;
-          return;
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
-          await resetPartial();
-          dReason = 'DeepSeek API failed: ' + shortErr(e);
-          setStatus('DeepSeek API failed - trying Zen…');
-        }
-      } else {
-        dReason = 'no DeepSeek key';
-      }
-      if (cfg.zen && cfg.zen.length) {
-        try {
-          var dz = await callZen({ candidates: cfg.zen, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-          assistant.routeNote = 'Zen - ' + dz.model + ' (' + dReason + ')';
+          var zr = await callZen({ model: cfg.id, free: false, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('OpenCode Zen', zr.model, directErr ? d.brand + ' direct failed: ' + shortErr(directErr) : '');
           return;
         } catch (e2) {
           if (e2 && e2.name === 'AbortError') throw e2;
           await resetPartial();
-          dReason += '; Zen failed: ' + shortErr(e2);
-          setStatus('Falling back to the free pool…');
+          if (directErr) throw new Error('Check keys in Engine - ' + cfg.id + ': ' + shortErr(directErr) + ' | Zen: ' + shortErr(e2));
+          throw new Error('Check your ' + d.brand + ' or Zen key in Engine - ' + cfg.id + ': ' + shortErr(e2));
         }
       }
-      await freeAnswer(dReason);
-      return;
-    }
-    // gpt-free, gpt-openai, gpt-oss, gpt-oss-20b, gpt-reasoning (and any unknown kind)
-    await freeAnswer('');
+      if (directErr) throw new Error('Check your ' + d.brand + ' key in Engine - ' + directModel + ': ' + shortErr(directErr));
+      throw new Error(cfg.label + ' (' + directModel + ') needs your ' + d.brand + ' API key (or a Zen key) - add it in Engine.');
     }
 
     // Vision safety net: if a route fails (or returns nothing) on a message carrying image input,
-    // retry once with the images stripped - the document text context stays in the message.
+    // retry once on the SAME model/route with the images stripped - document text stays in the message.
     var visionIn = historyHasImages(baseHistory);
     try {
       await runOnce();
@@ -1734,12 +1899,15 @@
       if (!visionIn) throw e;
       var partial = String(assistant.text || '').trim();
       var msg = shortErr(e);
+      // Key prompts, config and transport errors are not image rejections - show them as-is.
+      var routeIssue = /API key|needs an|needs your|in Engine|not configured|rate-limited|unreachable|No internet|offline/i.test(msg);
+      if (routeIssue) throw e;
       var visionRefusal = /image|vision|multimodal|content|unsupported|invalid|400|415|422/i.test(msg);
       if (partial && !visionRefusal) throw e;
       assistant.text = '';
       assistant.routeNote = '';
       schedulePendingRender(assistant);
-      setStatus('Image was not accepted on that route - retrying with the document text only…');
+      setStatus('Image was not accepted on that route - retrying with the document text only.');
       history = stripImagesFromHistory(baseHistory);
       try {
         await runOnce();
@@ -1931,7 +2099,7 @@
   var overlayDownload = null;
   var deleteConfirmAt = 0;
   var clearConfirmAt = 0;
-  var freeCooldownUntil = 0;     // epoch ms until which the free pool is known rate-limited (recorded after a 402)
+  var freeCooldownUntil = 0;     // epoch ms until which Pollinations free is known rate-limited (recorded after a 402)
   var pendingAttachments = [];   // staged in the composer tray (not yet sent); entries carry state/text/meta/thumb
   var attachBatch = null;        // { total, current:{name,loaded,total,index,count}, errors:[] } while native copies picks
   var visionCache = new Map();   // att.id -> { url: data:image/jpeg;base64,..., mime } (runtime only, never persisted)
@@ -1960,15 +2128,19 @@
     for (var i = 0; i < chat.messages.length; i++) if (chat.messages[i].id === id) return chat.messages[i];
     return null;
   }
-  function modelLabel(id) { var m = MODELS[id] || MODELS['gpt-free']; return m.label; }
-  function providerRank(p) { return p === 'opencode' ? 0 : p === 'chatgpt' ? 1 : 2; }
+  function modelLabel(id) { var m = MODELS[id] || MODELS[DEFAULT_MODEL]; return m.label; }
+  function providerLabel(p) { return PROVIDER_LABELS[p] || p || 'Other'; }
+  function providerRank(p) {
+    var i = PROVIDER_ORDER.indexOf(p);
+    return i < 0 ? PROVIDER_ORDER.length + 1 : i;
+  }
   function providersWithModels() {
     var seen = {};
     Object.keys(MODELS).forEach(function (id) { seen[MODELS[id].provider || 'other'] = true; });
     return Object.keys(seen).sort(function (a, b) {
       var ra = providerRank(a), rb = providerRank(b);
       if (ra !== rb) return ra - rb;
-      return a.localeCompare(b);
+      return providerLabel(a).localeCompare(providerLabel(b));
     });
   }
   function modelsForProvider(provider) {
@@ -1981,7 +2153,12 @@
   function modelSub(m) {
     if (!m) return '';
     if (m.sub) return m.sub;
-    return (m.id || '') + (m.ctx ? ' \u00b7 ' + fmtTokens(m.ctx) + ' ctx' : '');
+    var bits = [m.id || ''];
+    if (m.ctx) bits.push(fmtTokens(m.ctx) + ' ctx');
+    if (m.free) bits.push('free');
+    else if (m.cost) bits.push(m.cost);
+    if (m.api && m.api !== m.id) bits.push('API ' + m.api);
+    return bits.join(' \u00b7 ');
   }
 
   // ------------------------------------------------------------------ toast + net
@@ -4597,13 +4774,14 @@
   function openModelSheet() {
     openSheet('Model', function (body) {
       var note = el('p', 'sheet-note');
-      note.innerHTML = 'Model for this chat. <b>FREE</b> = the opencode free models and the <b>chatgpt</b> free pool (gpt-free, gpt-openai, gpt-oss, gpt-oss-20b, gpt-reasoning) - no account, no key. <b>ChatGPT Astra</b> (12 models) tries OpenCode Zen from the phone and drops to the free pool when Zen refuses. <b>DeepSeek</b> uses your DeepSeek key from Engine when saved, else Zen then the free pool. <b>Claude</b> uses your Anthropic key from Engine when saved, else the free pool. Every model answers on any phone network - the free pool plus the keyless backup engine sits behind all of them.';
+      note.innerHTML = 'These are <b>real models</b> with their real ids. The picked id is sent exactly to its own provider - <b>never</b> silently answered by a different model. <b>ChatGPT</b> (OpenAI), <b>Claude</b> (Anthropic), <b>Gemini</b> (Google), <b>Grok</b> (xAI) and <b>DeepSeek</b> call their vendor API with the key saved in Engine; with no vendor key they try OpenCode Zen with your Zen key under the same id. <b>Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon, Flint</b> and the DeepSeek fast variants are OpenCode Zen models (Zen key in Engine). <b>FREE</b> needs no key: 9 OpenCode Zen free models (public bearer), <b>Nemotron 3.5 Lightning</b> via Pollinations (openai-fast) and 3 LLM7 turbo models. If a model cannot be reached, the chat shows that model\'s key prompt or upstream error.';
       body.appendChild(note);
       providersWithModels().forEach(function (provider) {
-        var head = el('div', 'pick-group'); head.textContent = provider;
+        var ids = modelsForProvider(provider);
+        var head = el('div', 'pick-group'); head.textContent = providerLabel(provider) + ' \u2014 ' + ids.length;
         body.appendChild(head);
         var list = el('div', 'pick-list');
-        modelsForProvider(provider).forEach(function (id) {
+        ids.forEach(function (id) {
           var m = MODELS[id];
           var active = state.model === id;
           var btn = el('button', 'pick' + (active ? ' active' : ''));
@@ -4844,17 +5022,36 @@
       return '<option value="' + n + '"' + (n === bridgeEveryNow ? ' selected' : '') + '>' + (n ? 'every ' + bridgeEveryLabel(n) : 'off') + '</option>';
     }).join('');
     var imgModeLabel = s.pollinationsKey ? 'flux · API key saved' : (bridgeConfigured() ? 'flux · via bridge, IP rotates' : 'flux · keyless (1 / 45 s per network)');
+    var allModelIds = Object.keys(MODELS);
+    var zenCount = 0;
+    var freeCount = 0;
+    allModelIds.forEach(function (id) {
+      var km = MODELS[id].kind;
+      if (km === 'zen' || km === 'zen-free') zenCount++;
+      if (MODELS[id].free) freeCount++;
+    });
+    var keyed = [];
+    if (s.openaiKey) keyed.push('OpenAI');
+    if (s.anthropicKey) keyed.push('Anthropic');
+    if (s.geminiKey) keyed.push('Gemini');
+    if (s.xaiKey) keyed.push('xAI');
+    if (s.deepseekKey) keyed.push('DeepSeek');
+    if (s.zenKey) keyed.push('Zen');
+    var keySummary = keyed.length ? keyed.join(', ') : 'none - open the cards below to add keys';
+    var curModel = MODELS[state.model] || MODELS[DEFAULT_MODEL];
     dom.engine.innerHTML = '' +
       '<div class="card">' +
         '<div class="card-title">Standalone engine</div>' +
-        '<div class="card-sub">Runs inside this app on the phone - no laptop, no bridge, no account needed.</div>' +
+        '<div class="card-sub">Runs inside this app on the phone - no laptop, no bridge, no account needed. Every pick sends its exact real model id to its own provider - never another model in its place.</div>' +
         '<div class="kv"><span>Network</span><b>' + (online ? 'online' : 'offline') + '</b></div>' +
         '<div class="kv"><span>Chat model</span><b>' + esc(modelLabel(state.model)) + '</b></div>' +
-        '<div class="kv"><span>Models</span><b>31 + Custom API</b></div>' +
+        '<div class="kv"><span>Model id</span><b>' + esc(curModel.id) + '</b></div>' +
+        '<div class="kv"><span>Models</span><b>' + allModelIds.length + ' real models (' + zenCount + ' OpenCode Zen, ' + freeCount + ' free, Custom)</b></div>' +
+        '<div class="kv"><span>Saved keys</span><b>' + esc(keySummary) + '</b></div>' +
         '<div class="kv"><span>Voice input</span><b>mic enabled</b></div>' +
         '<div class="kv"><span>Chats on phone</span><b>' + state.chats.length + '</b></div>' +
-        '<div class="kv"><span>Routing</span><b>31 models · free pool + Zen</b></div>' +
-        '<div class="kv"><span>Text pool</span><b>openai-fast · unlimited</b></div>' +
+        '<div class="kv"><span>Routing</span><b>exact id - vendor key, else Zen key, else key prompt</b></div>' +
+        '<div class="kv"><span>Free chat</span><b>Pollinations openai-fast (Nemotron 3.5 Lightning), 3 LLM7 turbo models, 9 Zen free models</b></div>' +
         '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + '</b></div>' +
         '<div class="kv"><span>Video</span><b>recorded here from canvas 10-30 min, kept on the phone</b></div>' +
         '<div class="kv"><span>Theme</span><b>' + (s.theme === 'light' ? 'light' : 'dark (black)') + '</b></div>' +
@@ -4868,28 +5065,52 @@
         '</div>' +
       '</div>' +
       '<div class="card">' +
-        '<div class="card-title">Claude - Anthropic API key</div>' +
-        '<div class="card-sub">With a key saved, Claude Opus 5.6 / Sonnet 5.5 / Haiku 5.5 call Anthropic directly from the phone. With no key (or a rejected key) they answer through the free pool.</div>' +
+        '<div class="card-title">OpenAI - API key (ChatGPT models)</div>' +
+        '<div class="card-sub">With an OpenAI key saved, GPT-5 / GPT-5.x / GPT-6.x (gpt-5.4, gpt-6.3-astra, ...) call api.openai.com with the exact id picked. With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt. No other model answers in its place.</div>' +
+        '<label class="field-label" for="setOpenaiKey">API key</label>' +
+        '<input id="setOpenaiKey" class="field" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" value="' + esc(s.openaiKey || '') + '">' +
+        '<div class="row"><button id="saveOpenaiKey" class="btn primary" type="button">Save key</button><button id="clearOpenaiKey" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + (s.openaiKey ? ' ok' : '') + '" id="openaiStatus">' + (s.openaiKey ? 'Key saved - GPT models call api.openai.com with the exact id.' : 'No key - GPT models use your Zen key under the same id, or show the key prompt.') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Anthropic - API key (Claude models)</div>' +
+        '<div class="card-sub">With an Anthropic key saved, every Claude model (Opus, Sonnet, Haiku, Fable) calls api.anthropic.com with the exact id. With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt. No other model answers in its place.</div>' +
         '<label class="field-label" for="setAnthropicKey">API key</label>' +
-        '<input id="setAnthropicKey" class="field" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false" value="' + esc(s.anthropicKey || '') + '">' +
+        '<input id="setAnthropicKey" class="field" type="password" placeholder="sk-ant-..." autocomplete="off" spellcheck="false" value="' + esc(s.anthropicKey || '') + '">' +
         '<div class="row"><button id="saveAnthropic" class="btn primary" type="button">Save key</button><button id="clearAnthropic" class="btn" type="button">Remove</button></div>' +
-        '<div class="card-status' + (s.anthropicKey ? ' ok' : '') + '" id="anthropicStatus">' + (s.anthropicKey ? 'Key saved - Claude models call Anthropic directly.' : 'No key - Claude models use the free pool (text).') + '</div>' +
+        '<div class="card-status' + (s.anthropicKey ? ' ok' : '') + '" id="anthropicStatus">' + (s.anthropicKey ? 'Key saved - Claude models call api.anthropic.com with the exact id.' : 'No key - Claude models use your Zen key under the same id, or show the key prompt.') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Google Gemini - API key</div>' +
+        '<div class="card-sub">With a Google AI Studio (Gemini) key saved, every Gemini model calls generativelanguage.googleapis.com (streamGenerateContent, SSE) with the exact id (gemini-3.5-flash, gemini-4-carbon, ...). With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt.</div>' +
+        '<label class="field-label" for="setGeminiKey">API key</label>' +
+        '<input id="setGeminiKey" class="field" type="password" placeholder="AIza..." autocomplete="off" spellcheck="false" value="' + esc(s.geminiKey || '') + '">' +
+        '<div class="row"><button id="saveGeminiKey" class="btn primary" type="button">Save key</button><button id="clearGeminiKey" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + (s.geminiKey ? ' ok' : '') + '" id="geminiStatus">' + (s.geminiKey ? 'Key saved - Gemini models call generativelanguage.googleapis.com with the exact id.' : 'No key - Gemini models use your Zen key under the same id, or show the key prompt.') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">xAI - API key (Grok models)</div>' +
+        '<div class="card-sub">With an xAI key saved, Grok 4.5 / 4.6 / 4.7 / Grok Build call api.x.ai with the exact id. With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt.</div>' +
+        '<label class="field-label" for="setXaiKey">API key</label>' +
+        '<input id="setXaiKey" class="field" type="password" placeholder="xai-..." autocomplete="off" spellcheck="false" value="' + esc(s.xaiKey || '') + '">' +
+        '<div class="row"><button id="saveXaiKey" class="btn primary" type="button">Save key</button><button id="clearXaiKey" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + (s.xaiKey ? ' ok' : '') + '" id="xaiStatus">' + (s.xaiKey ? 'Key saved - Grok models call api.x.ai with the exact id.' : 'No key - Grok models use your Zen key under the same id, or show the key prompt.') + '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">DeepSeek - API key</div>' +
-        '<div class="card-sub">With a key saved, DeepSeek V4.1 Flash / V4 Pro call api.deepseek.com from the phone. With no key (or a rejected key) they try OpenCode Zen first, then the free pool.</div>' +
+        '<div class="card-sub">With a DeepSeek key saved, DeepSeek V4.1 Flash 1214 (sent as deepseek-flash) and DeepSeek V4 Pro call api.deepseek.com directly. With no key, the same Zen id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt. The -fast / -ultra-fast / -free DeepSeek ids are Zen-only.</div>' +
         '<label class="field-label" for="setDeepseekKey">API key</label>' +
-        '<input id="setDeepseekKey" class="field" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" value="' + esc(s.deepseekKey || '') + '">' +
+        '<input id="setDeepseekKey" class="field" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" value="' + esc(s.deepseekKey || '') + '">' +
         '<div class="row"><button id="saveDeepseek" class="btn primary" type="button">Save key</button><button id="clearDeepseek" class="btn" type="button">Remove</button></div>' +
-        '<div class="card-status' + (s.deepseekKey ? ' ok' : '') + '" id="deepseekStatus">' + (s.deepseekKey ? 'Key saved - DeepSeek models call DeepSeek directly.' : 'No key - DeepSeek models try Zen, then the free pool.') + '</div>' +
+        '<div class="card-status' + (s.deepseekKey ? ' ok' : '') + '" id="deepseekStatus">' + (s.deepseekKey ? 'Key saved - DeepSeek models call api.deepseek.com directly.' : 'No key - DeepSeek models use your Zen key under the same id, or show the key prompt.') + '</div>' +
       '</div>' +
       '<div class="card">' +
-        '<div class="card-title">OpenCode Zen - API key (optional)</div>' +
-        '<div class="card-sub">The non-free models (ChatGPT 6.3 Astra, GPT-6, Sol, DeepSeek V4 Pro...) ask opencode.ai/zen through the app\'s native bridge, so WebView CORS never blocks them. With no key the app sends the keyless public bearer (free Zen models) and falls back to the free pool. With a Zen API key saved, your key is tried first for every Zen model and the public bearer is still kept as the fallback.</div>' +
+        '<div class="card-title">OpenCode Zen - API key</div>' +
+        '<div class="card-sub">OpenCode Zen serves ' + zenCount + ' models: the GPT, Claude, Gemini, Grok and DeepSeek ids plus Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon and Flint. Requests go through the app\'s native HTTP bridge, so WebView CORS never blocks them. The 9 zero-cost Zen models (big-pickle, iceman-free, deepseek-v4.1-flash-free, muse-ember-1.1-free, flint-v1.1-free, hy4-flash-free, mimo-v2.6-flash-free, nemotron-3.5-super-vl-free, nemotron-3.5-lightning-free) work keyless on the public bearer; every other Zen id needs your Zen key saved here and is sent alone, never swapped for another model.</div>' +
         '<label class="field-label" for="setZenKey">Zen API key</label>' +
         '<input id="setZenKey" class="field" type="password" placeholder="Zen API key" autocomplete="off" spellcheck="false" value="' + esc(s.zenKey || '') + '">' +
-        '<div class="row"><button id="saveZenKey" class="btn primary" type="button">Save key</button><button id="clearZenKey" class="btn" type="button">Remove</button></div>' +
-        '<div class="card-status' + (s.zenKey ? ' ok' : '') + '" id="zenStatus">' + (s.zenKey ? 'Key saved - Zen models use your key first, then the public bearer.' : 'No key - free Zen models use the public bearer; paid models fall back to the free pool.') + '</div>' +
+        '<div class="row"><button id="saveZenKey" class="btn primary" type="button">Save key</button><button id="clearZenKey" class="btn" type="button">Clear</button></div>' +
+        '<div class="card-status' + (s.zenKey ? ' ok' : '') + '" id="zenStatus">' + (s.zenKey ? 'Key saved - paid Zen models use your key; the 9 free Zen models still work keyless.' : 'No key - the 9 free Zen models use the public bearer; paid Zen models show the key prompt.') + '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Custom OpenAI-compatible API</div>' +
@@ -4897,7 +5118,7 @@
         '<label class="field-label" for="setCustomBase">Base URL</label>' +
         '<input id="setCustomBase" class="field" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" value="' + esc(s.customBase || '') + '">' +
         '<label class="field-label" for="setCustomKey">API key (optional)</label>' +
-        '<input id="setCustomKey" class="field" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" value="' + esc(s.customKey || '') + '">' +
+        '<input id="setCustomKey" class="field" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" value="' + esc(s.customKey || '') + '">' +
         '<label class="field-label" for="setCustomModel">Model</label>' +
         '<input id="setCustomModel" class="field" type="text" placeholder="gpt-5" autocomplete="off" spellcheck="false" value="' + esc(s.customModel || '') + '">' +
         '<div class="row"><button id="saveCustom" class="btn primary" type="button">Save endpoint</button></div>' +
@@ -4907,7 +5128,7 @@
         '<div class="card-title">Images - Pollinations API key (optional)</div>' +
         '<div class="card-sub">Keyless Pollinations allows 1 image every 45 seconds per network IP (HTTP 402, then it works again). With a bridge connected the app rotates its exit IP instead. With your own Pollinations key saved (enter.pollinations.ai), images call gen.pollinations.ai with your key and skip the free limit.</div>' +
         '<label class="field-label" for="setPollinationsKey">API key</label>' +
-        '<input id="setPollinationsKey" class="field" type="password" placeholder="pk_… (optional)" autocomplete="off" spellcheck="false" value="' + esc(s.pollinationsKey || '') + '">' +
+        '<input id="setPollinationsKey" class="field" type="password" placeholder="pk_... (optional)" autocomplete="off" spellcheck="false" value="' + esc(s.pollinationsKey || '') + '">' +
         '<div class="row"><button id="savePollKey" class="btn primary" type="button">Save key</button><button id="clearPollKey" class="btn" type="button">Remove</button></div>' +
         '<div class="card-status' + (s.pollinationsKey ? ' ok' : '') + '">' + (s.pollinationsKey ? 'Key saved - generated images use gen.pollinations.ai.' : 'No key - generated images use the free tier (1 image / 45 s per network).') + '</div>' +
       '</div>' +
@@ -4924,67 +5145,109 @@
         '<div class="card-title">Bridge server - image proxy + IP rotation (optional)</div>' +
         '<div class="card-sub">The bridge (OpenCode-Infinite-Mobile server on your laptop or any always-on machine) gives you the full engine and a rotating WARP exit IP. When connected, generated images are fetched through the bridge: the bridge rotates its exit IP automatically whenever Pollinations answers 402 free-limit, so the 45-second limit disappears. Paste the bridge link (the <b>#k=</b> link fills the pair code automatically) and tap Save.</div>' +
         '<label class="field-label" for="setBridgeBase">Bridge URL</label>' +
-        '<input id="setBridgeBase" class="field" type="url" placeholder="https://….trycloudflare.com" autocomplete="off" spellcheck="false" value="' + esc(s.bridgeBase || '') + '">' +
+        '<input id="setBridgeBase" class="field" type="url" placeholder="https://...trycloudflare.com" autocomplete="off" spellcheck="false" value="' + esc(s.bridgeBase || '') + '">' +
         '<label class="field-label" for="setBridgeCode">Pair code</label>' +
         '<input id="setBridgeCode" class="field" type="text" inputmode="numeric" placeholder="6-digit pair code" autocomplete="off" spellcheck="false" value="' + esc(s.bridgeCode || '') + '">' +
         '<div class="row"><button id="saveBridgeBtn" class="btn primary" type="button">Save bridge</button><button id="clearBridgeBtn" class="btn" type="button">Clear</button></div>' +
-        '<div class="card-status" id="bridgeStatus">' + (bridgeConfigured() ? 'Checking bridge…' : 'Not connected - images fetch directly from this phone (free tier: 1 image every 45 s per network).') + '</div>' +
+        '<div class="card-status" id="bridgeStatus">' + (bridgeConfigured() ? 'Checking bridge.' : 'Not connected - images fetch directly from this phone (free tier: 1 image every 45 s per network).') + '</div>' +
         '<label class="field-label" for="bridgeAuto">Auto-rotate on the Pollinations free limit</label>' +
         '<label class="row" style="gap:8px;align-items:center;margin-bottom:8px"><input id="bridgeAuto" type="checkbox"' + (bridgeAutoNow ? ' checked' : '') + '><span>Rotate the bridge exit IP automatically when a free limit answers</span></label>' +
         '<label class="field-label" for="bridgeEvery">Automatic IP change on a timer</label>' +
         '<select id="bridgeEvery" class="field">' + everyOpts + '</select>' +
         '<div class="row"><button id="rotateIpBtn" class="btn primary" type="button">Rotate IP now</button></div>' +
-        '<div class="row"><button id="openBridgeBtn" class="btn" type="button">Laptop bridge links…</button></div>' +
+        '<div class="row"><button id="openBridgeBtn" class="btn" type="button">Laptop bridge links</button></div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Data on this phone</div>' +
         '<div class="card-sub">Chats and settings live in this app. Created files go to the phone\'s Downloads folder.</div>' +
         '<div class="row"><button id="clearAllBtn" class="btn danger" type="button">Clear all chats</button></div>' +
       '</div>' +
-      '<div class="about">OpenCode Infinite ' + APP_VERSION + ' · standalone · ' + esc(appInfo()) + '</div>';
+      '<div class="about">OpenCode Infinite ' + APP_VERSION + ' \u00b7 standalone \u00b7 ' + esc(appInfo()) + '</div>';
 
     var $ = function (id) { return document.getElementById(id); };
+    $('saveOpenaiKey').addEventListener('click', function () {
+      state.settings.openaiKey = String($('setOpenaiKey').value || '').trim();
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast(state.settings.openaiKey ? 'OpenAI key saved - GPT models call api.openai.com' : 'OpenAI key removed');
+    });
+    $('clearOpenaiKey').addEventListener('click', function () {
+      state.settings.openaiKey = '';
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast('OpenAI key removed - GPT models now use a Zen key or show the key prompt');
+    });
     $('saveAnthropic').addEventListener('click', function () {
       state.settings.anthropicKey = String($('setAnthropicKey').value || '').trim();
       saveState();
       renderEngine();
       updateComposer();
-      toast(state.settings.anthropicKey ? 'Claude key saved' : 'Claude key removed');
+      toast(state.settings.anthropicKey ? 'Anthropic key saved - Claude models call api.anthropic.com' : 'Anthropic key removed');
     });
     $('clearAnthropic').addEventListener('click', function () {
       state.settings.anthropicKey = '';
       saveState();
       renderEngine();
       updateComposer();
-      toast('Claude key removed - Claude models now use the free pool');
+      toast('Anthropic key removed - Claude models now use a Zen key or show the key prompt');
+    });
+    $('saveGeminiKey').addEventListener('click', function () {
+      state.settings.geminiKey = String($('setGeminiKey').value || '').trim();
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast(state.settings.geminiKey ? 'Gemini key saved - Gemini models call generativelanguage.googleapis.com' : 'Gemini key removed');
+    });
+    $('clearGeminiKey').addEventListener('click', function () {
+      state.settings.geminiKey = '';
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast('Gemini key removed - Gemini models now use a Zen key or show the key prompt');
+    });
+    $('saveXaiKey').addEventListener('click', function () {
+      state.settings.xaiKey = String($('setXaiKey').value || '').trim();
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast(state.settings.xaiKey ? 'xAI key saved - Grok models call api.x.ai' : 'xAI key removed');
+    });
+    $('clearXaiKey').addEventListener('click', function () {
+      state.settings.xaiKey = '';
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast('xAI key removed - Grok models now use a Zen key or show the key prompt');
     });
     $('saveDeepseek').addEventListener('click', function () {
       state.settings.deepseekKey = String($('setDeepseekKey').value || '').trim();
       saveState();
       renderEngine();
       updateComposer();
-      toast(state.settings.deepseekKey ? 'DeepSeek key saved' : 'DeepSeek key removed');
+      toast(state.settings.deepseekKey ? 'DeepSeek key saved - DeepSeek models call api.deepseek.com' : 'DeepSeek key removed');
     });
     $('clearDeepseek').addEventListener('click', function () {
       state.settings.deepseekKey = '';
       saveState();
       renderEngine();
       updateComposer();
-      toast('DeepSeek key removed - DeepSeek models now try Zen, then the free pool');
+      toast('DeepSeek key removed - DeepSeek models now use a Zen key or show the key prompt');
     });
     $('saveZenKey').addEventListener('click', function () {
       state.settings.zenKey = String($('setZenKey').value || '').trim();
       saveState();
       renderEngine();
       updateComposer();
-      toast(state.settings.zenKey ? 'Zen key saved - tried first for every Zen model' : 'Zen key removed - keyless public bearer only');
+      toast(state.settings.zenKey ? 'Zen key saved - paid Zen models use your key' : 'Zen key removed');
     });
     $('clearZenKey').addEventListener('click', function () {
       state.settings.zenKey = '';
       saveState();
       renderEngine();
       updateComposer();
-      toast('Zen key removed - keyless public bearer only');
+      toast('Zen key removed - only the 9 free Zen models stay keyless');
     });
     $('themeDarkBtn').addEventListener('click', function () { setTheme('dark'); });
     $('themeLightBtn').addEventListener('click', function () { setTheme('light'); });
@@ -5117,7 +5380,7 @@
     if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
-  function baseModel() { return MODELS[state.model] || MODELS['gpt-free']; }
+  function baseModel() { return MODELS[state.model] || MODELS[DEFAULT_MODEL]; }
 
   async function sendMessage(rawText, presetAtts) {
     if (busy) return;
@@ -5645,7 +5908,11 @@
       buildSystemPrompt: buildSystemPrompt, fitMessagesForFree: fitMessagesForFree, toAnthropicMessages: toAnthropicMessages,
       buildOpenAiMessages: buildOpenAiMessages, consumeOpenAiStream: consumeOpenAiStream, consumeAnthropicStream: consumeAnthropicStream,
       callFree: callFree, callLlm7: callLlm7, callClaude: callClaude, callZen: callZen, callDeepSeek: callDeepSeek, callCustom: callCustom, fetchTimed: fetchTimed,
-      streamReply: streamReply, modelLabel: modelLabel, modelSub: modelSub, providersWithModels: providersWithModels, modelsForProvider: modelsForProvider, providerRank: providerRank,
+      callOpenAi: callOpenAi, callXai: callXai, callGemini: callGemini, postOpenAiCompatible: postOpenAiCompatible, toGeminiRequest: toGeminiRequest, geminiChunkText: geminiChunkText, consumeGeminiStream: consumeGeminiStream,
+      streamReply: streamReply, modelLabel: modelLabel, modelSub: modelSub, providersWithModels: providersWithModels, modelsForProvider: modelsForProvider, providerRank: providerRank, providerLabel: providerLabel,
+      // v2.8 exact-model routing constants
+      OPENAI_ENDPOINT: OPENAI_ENDPOINT, XAI_ENDPOINT: XAI_ENDPOINT, GEMINI_ENDPOINT_BASE: GEMINI_ENDPOINT_BASE, ANTHROPIC_ENDPOINT: ANTHROPIC_ENDPOINT, DEEPSEEK_ENDPOINT: DEEPSEEK_ENDPOINT, FREE_ENDPOINT: FREE_ENDPOINT,
+      DEFAULT_MODEL: DEFAULT_MODEL, MODEL_ALIASES: MODEL_ALIASES, PROVIDER_LABELS: PROVIDER_LABELS, PROVIDER_ORDER: PROVIDER_ORDER, FREE_CHAR_LIMIT: FREE_CHAR_LIMIT, LLM7_CHAR_LIMIT: LLM7_CHAR_LIMIT,
       // v2.7: native HTTP bridge, theme, video length + studio
       nativeHttpFetch: nativeHttpFetch, nativeHttpAvailable: nativeHttpAvailable, apiFetch: apiFetch,
       videoSecsClamp: videoSecsClamp, fmtDur: fmtDur, currentTheme: currentTheme, applyTheme: applyTheme, toggleTheme: toggleTheme, setTheme: setTheme,
@@ -5665,7 +5932,7 @@
       ATTACH_TEXT_LIMIT: ATTACH_TEXT_LIMIT, ATTACH_CTX_LIMIT: ATTACH_CTX_LIMIT, LLM7_VISION_MODELS: LLM7_VISION_MODELS,
       normalizeAttachment: normalizeAttachment, attachKindFor: attachKindFor, attachKindLabel: attachKindLabel, attachBadgeText: attachBadgeText, attachExt: attachExt,
       buildAttachmentContext: buildAttachmentContext, historyTextForModel: historyTextForModel, collectHistory: collectHistory,
-      freeCandidatesFor: freeCandidatesFor, tuneMediaForSound: tuneMediaForSound, messageAttachmentEl: messageAttachmentEl,
+      tuneMediaForSound: tuneMediaForSound, messageAttachmentEl: messageAttachmentEl,
       stripImagesFromHistory: stripImagesFromHistory, historyHasImages: historyHasImages, hasVisualAttachment: hasVisualAttachment,
       cleanExtractedText: cleanExtractedText, cleanPlainText: cleanPlainText, capExtractedText: capExtractedText,
       decodeXmlEntities: decodeXmlEntities, docxXmlText: docxXmlText, odfXmlText: odfXmlText, htmlToPlainText: htmlToPlainText,
