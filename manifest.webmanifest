@@ -1,7 +1,7 @@
 {
   "name": "OpenCode Infinite",
   "short_name": "OpenCode",
-  "description": "OpenCode Infinite standalone phone app - 97 real models (OpenAI, Anthropic, Google, xAI, DeepSeek, OpenCode Zen + free), exact model routing, 500 MB attachments, 10-30 min video recording.",
+  "description": "OpenCode Infinite standalone phone app - 97 bundled chat models + live Zen catalog (145 models incl. GPT-6.3 Astra, Claude, Gemini, DeepSeek, Nemotron), exact model routing with visible fallback, image/video/audio generation, local unlimited Ollama, encrypted key vault, 500 MB attachments, 10-30 min video recording.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
