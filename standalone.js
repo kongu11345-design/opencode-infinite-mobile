@@ -1,4 +1,13 @@
 // OpenCode Infinite - standalone on-phone client (runs inside the Android WebView from bundled assets).
+// v2.7:
+//  - camera attach: app-private CaptureProvider target (content:// write grant) + result probe
+//    (provider uri, file path, data.getData, ClipData, extras, Bitmap, newest MediaStore row)
+//    and pending-camera state saved across activity recreation.
+//  - native HTTP/SSE bridge (OciNative.httpStart -> window.__ociNativeHttpHead/Chunk/End) so
+//    Zen / Anthropic / DeepSeek / Custom requests are not blocked by WebView CORS; optional Zen key.
+//  - themes: dark (true black, default) and light, toggle in the topbar + Engine card.
+//  - canvas video recording raised to 10-30 minutes (600-1800 s), streamed to disk while recording.
+//  - free Video Studio: built-in procedural canvas templates (no API key, no quota).
 // v2.6: fixes on top of v2.5 (v2.3 old bridge look + old catalog, camera/gallery/file attachments):
 //  - camera results: Java probes EXTRA_OUTPUT for real bytes, falls back to data.getData()/thumbnail,
 //    and grants the output uri through ClipData so OEM cameras can actually write.
@@ -41,7 +50,19 @@
   var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   var FREE_CHAR_LIMIT = 14500;
   var ZEN_CHAR_LIMIT = 60000;
-  var APP_VERSION = '2.6';
+  var APP_VERSION = '2.7';
+  var VIDEO_MIN_SECONDS = 600;      // 10 minutes
+  var VIDEO_MAX_SECONDS = 1800;     // 30 minutes
+  var VIDEO_DEFAULT_SECONDS = 600;  // 10 minutes
+  var VIDEO_BITRATE = 1200000;      // ~270 MB for a 30 min clip, under the 500 MB native cap
+  function videoSecsClamp(v) { return clamp(Number(v) || VIDEO_DEFAULT_SECONDS, VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS); }
+  function fmtDur(secs) {
+    secs = Math.max(0, Math.round(Number(secs) || 0));
+    var m = Math.floor(secs / 60), r = secs % 60;
+    if (m && !r) return m + ' min';
+    if (m) return m + ' min ' + r + 's';
+    return r + ' s';
+  }
   var ATTACH_HOST = 'oci-attach.local';
   var ATTACH_URL_BASE = 'https://' + ATTACH_HOST + '/a/';
   var MAX_ATTACH_BYTES = 500 * 1024 * 1024;   // 500 MB per file, hard cap (native enforces the same)
@@ -84,7 +105,7 @@
   ].join('\n');
 
   var IMAGE_HINT = "The user's request is an image request. You MUST include a ```image block with a rich visual prompt (plus at most one short caption line). The app generates the real picture from that prompt.";
-  var VIDEO_HINT = "The user's request is a video/animation request. You MUST include ONE ```html title=index.html block whose body is a full-screen <canvas> animation drawn every frame with requestAnimationFrame, looping cleanly, visually striking. The app records it into a video file automatically.";
+  var VIDEO_HINT = "The user's request is a video/animation request. You MUST include ONE ```html title=index.html block whose body is a full-screen <canvas> animation drawn every frame with requestAnimationFrame, looping cleanly, visually striking and continuous for minutes (the app records it into a real video file for 10-30 minutes automatically). Keep it fully self-contained: no external images, fonts, libraries, audio or network calls.";
 
   // Full bridge catalog (31 models) + Custom API, with on-phone routing per kind:
   //  free     - Pollinations free pool alias(es), then LLM7 backup
@@ -250,8 +271,8 @@
       activeChatId: null,
       model: 'gpt-free',
       settings: {
-        anthropicKey: '', deepseekKey: '', customBase: '', customKey: '', customModel: '', freeModel: 'openai-fast', videoSeconds: 6,
-        pollinationsKey: '', bridgeBase: '', bridgeCode: ''
+        anthropicKey: '', deepseekKey: '', customBase: '', customKey: '', customModel: '', freeModel: 'openai-fast', videoSeconds: VIDEO_DEFAULT_SECONDS,
+        pollinationsKey: '', bridgeBase: '', bridgeCode: '', zenKey: '', theme: 'dark'
       }
     };
   }
@@ -294,12 +315,13 @@
     var rawModel = raw.model === 'chatgpt-free' ? 'gpt-free' : raw.model;
     if (rawModel && MODELS[rawModel]) s.model = rawModel;
     if (raw.settings && typeof raw.settings === 'object') {
-      ['anthropicKey', 'deepseekKey', 'customBase', 'customKey', 'customModel', 'freeModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode'].forEach(function (k) {
+      ['anthropicKey', 'deepseekKey', 'customBase', 'customKey', 'customModel', 'freeModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode', 'zenKey'].forEach(function (k) {
         if (typeof raw.settings[k] === 'string') s.settings[k] = raw.settings[k];
       });
       s.settings.bridgeBase = String(s.settings.bridgeBase || '').trim();
       s.settings.bridgeCode = String(s.settings.bridgeCode || '').trim();
-      if (raw.settings.videoSeconds != null) s.settings.videoSeconds = clamp(raw.settings.videoSeconds, 2, 30);
+      s.settings.theme = raw.settings.theme === 'light' ? 'light' : 'dark';
+      if (raw.settings.videoSeconds != null) s.settings.videoSeconds = clamp(raw.settings.videoSeconds, VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS);
     }
     s.chats = s.chats.map(function (c) {
       if (!c || typeof c !== 'object') return null;
@@ -1004,6 +1026,192 @@
     filt.flush();
   }
 
+  // ---- v2.7 native HTTP bridge (OciNative.httpStart) ----
+  // WebView fetch() is subject to CORS: opencode.ai/zen answers OPTIONS with 404, so on-device
+  // Zen/Anthropic/DeepSeek/Custom requests died with "Failed to fetch". The Android side runs the
+  // request on java.net.HttpURLConnection (no CORS) and pushes status + UTF-8 chunks back through
+  // window.__ociNativeHttpHead/Chunk/End. This shim turns that into a fetch()-shaped Response so
+  // consumeOpenAiStream / consumeAnthropicStream / readErrorBody work unchanged.
+  var nativeHttpSeq = 0;
+  var nativeHttpPending = {};
+  function nativeHttpAvailable() {
+    var n = native();
+    return !!(n && typeof n.httpStart === 'function');
+  }
+  function nativeHttpMakeResponse(e) {
+    var status = e.status;
+    var resp = {
+      ok: status >= 200 && status < 300,
+      status: status,
+      statusText: '',
+      headers: {
+        get: function (k) {
+          k = String(k || '').toLowerCase();
+          if (k === 'content-type') return e.ctype || '';
+          return '';
+        }
+      },
+      body: {
+        getReader: function () {
+          return {
+            read: function () {
+              if (e.queue.length) return Promise.resolve({ done: false, value: e.enc.encode(e.queue.shift()) });
+              if (e.ended) {
+                if (e.endErr && !e.readErrSent) { e.readErrSent = true; return Promise.reject(e.endErr); }
+                return Promise.resolve({ done: true, value: undefined });
+              }
+              return new Promise(function (resolve, reject) { e.waiters.push({ resolve: resolve, reject: reject }); });
+            },
+            cancel: function () { return Promise.resolve(); }
+          };
+        }
+      },
+      text: function () {
+        if (e.ended) {
+          if (e.endErr) return Promise.reject(e.endErr);
+          return Promise.resolve(e.parts.join(''));
+        }
+        return new Promise(function (resolve, reject) { e.textWaiters.push({ resolve: resolve, reject: reject }); });
+      },
+      json: function () { return resp.text().then(function (t) { return JSON.parse(t); }); }
+    };
+    return resp;
+  }
+  function nativeHttpWire() {
+    if (typeof window === 'undefined' || window.__ociNativeHttpWired) return;
+    window.__ociNativeHttpWired = true;
+    window.__ociNativeHttpHead = function (id, status, ctype) {
+      var e = nativeHttpPending[id];
+      if (!e || e.settled) return;
+      e.settled = true;
+      e.status = Number(status) || 0;
+      e.ctype = String(ctype || '');
+      if (e.timer) { clearTimeout(e.timer); e.timer = 0; }
+      if (e.onAbort && e.signal) { try { e.signal.removeEventListener('abort', e.onAbort); } catch (x) {} }
+      e.resolveHead(nativeHttpMakeResponse(e));
+    };
+    window.__ociNativeHttpChunk = function (id, chunk) {
+      var e = nativeHttpPending[id];
+      if (!e) return;
+      if (typeof chunk !== 'string') chunk = String(chunk == null ? '' : chunk);
+      if (!chunk) return;
+      e.parts.push(chunk);
+      if (e.waiters.length) {
+        var w = e.waiters.shift();
+        w.resolve({ done: false, value: e.enc.encode(chunk) });
+      } else {
+        e.queue.push(chunk);
+      }
+    };
+    window.__ociNativeHttpEnd = function (id, err) {
+      var e = nativeHttpPending[id];
+      if (!e) return;
+      delete nativeHttpPending[id];
+      if (e.timer) { clearTimeout(e.timer); e.timer = 0; }
+      if (e.onAbort && e.signal) { try { e.signal.removeEventListener('abort', e.onAbort); } catch (x) {} }
+      var msg = String(err || '');
+      var endErr = null;
+      if (e.aborted) { endErr = new Error('Aborted'); endErr.name = 'AbortError'; }
+      else if (msg) endErr = new Error(msg);
+      if (!e.settled) {
+        e.settled = true;
+        e.rejectHead(endErr || new Error(msg || 'connection failed'));
+        return;
+      }
+      e.ended = true;
+      e.endErr = endErr;
+      while (e.waiters.length) {
+        var w = e.waiters.shift();
+        if (endErr) w.reject(endErr); else w.resolve({ done: true, value: undefined });
+      }
+      var tws = e.textWaiters; e.textWaiters = [];
+      for (var i = 0; i < tws.length; i++) {
+        if (endErr) tws[i].reject(endErr); else tws[i].resolve(e.parts.join(''));
+      }
+    };
+  }
+  function nativeHttpFetch(url, init, signal, timeoutMs) {
+    nativeHttpWire();
+    init = init || {};
+    return new Promise(function (resolve, reject) {
+      var n = native();
+      if (!n || typeof n.httpStart !== 'function') { reject(new Error('native HTTP unavailable')); return; }
+      var id = 'h' + (++nativeHttpSeq).toString(36) + Date.now().toString(36).slice(-3);
+      var headers = {};
+      try {
+        if (init.headers) {
+          if (Array.isArray(init.headers)) {
+            init.headers.forEach(function (p) { if (p && p.length >= 2 && p[1] != null) headers[String(p[0])] = String(p[1]); });
+          } else if (typeof init.headers.forEach === 'function' && typeof init.headers.entries === 'function') {
+            init.headers.forEach(function (v, k) { if (v != null) headers[String(k)] = String(v); });
+          } else {
+            Object.keys(init.headers).forEach(function (k) { if (init.headers[k] != null) headers[k] = String(init.headers[k]); });
+          }
+        }
+      } catch (e) { headers = {}; }
+      var body = null;
+      if (init.body != null) body = (typeof init.body === 'string') ? init.body : String(init.body);
+      var wait = Math.max(1000, Number(timeoutMs) || 60000);
+      var e = {
+        enc: new TextEncoder(), parts: [], queue: [], waiters: [], textWaiters: [],
+        status: 0, ctype: '', settled: false, ended: false, endErr: null, readErrSent: false,
+        aborted: false, signal: signal || null, onAbort: null, timer: 0,
+        resolveHead: resolve, rejectHead: reject
+      };
+      if (signal && signal.aborted) {
+        var ae0 = new Error('Aborted'); ae0.name = 'AbortError';
+        reject(ae0);
+        return;
+      }
+      e.timer = setTimeout(function () {
+        if (e.settled) return;
+        e.settled = true;
+        e.aborted = true;
+        delete nativeHttpPending[id];
+        try { n.httpAbort(id); } catch (x) {}
+        reject(new Error('timed out after ' + Math.round(wait / 1000) + 's (no response on this network)'));
+      }, wait + 8000);
+      if (signal) {
+        e.onAbort = function () {
+          if (e.aborted) return;
+          e.aborted = true;
+          try { n.httpAbort(id); } catch (x) {}
+        };
+        try { signal.addEventListener('abort', e.onAbort); } catch (x) {}
+      }
+      nativeHttpPending[id] = e;
+      var started = '';
+      try {
+        started = n.httpStart(id, String(url), JSON.stringify(headers), body, wait);
+      } catch (err) {
+        delete nativeHttpPending[id];
+        clearTimeout(e.timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      if (started !== 'ok') {
+        delete nativeHttpPending[id];
+        clearTimeout(e.timer);
+        reject(new Error('native HTTP: ' + (started || 'start failed')));
+      }
+    });
+  }
+  // Prefer the native bridge on the phone (no CORS at all); browser PWA + Node tests use fetch.
+  async function apiFetch(url, init, signal, timeoutMs) {
+    if (nativeHttpAvailable()) {
+      try {
+        return await nativeHttpFetch(url, init, signal, timeoutMs);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        // A start-level failure (bad url, blocked cleartext) still gets one plain fetch attempt.
+        var msg = String((e && e.message) || e);
+        if (!/^native HTTP:|^timed out/.test(msg)) throw e;
+        return await fetchTimed(url, init, signal, timeoutMs);
+      }
+    }
+    return await fetchTimed(url, init, signal, timeoutMs);
+  }
+
   // fetch with a hard timeout that still honours the caller's abort signal.
   // A timed-out request rejects with a plain Error (retryable); a user stop rejects with AbortError.
   async function fetchTimed(url, init, signal, timeoutMs) {
@@ -1066,7 +1274,7 @@
       var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
       var res;
       try {
-        res = await fetchTimed(LLM7_ENDPOINT, {
+        res = await apiFetch(LLM7_ENDPOINT, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ model: model, messages: msgs, stream: true }),
@@ -1135,7 +1343,7 @@
       var res = null;
       var netErr = null;
       try {
-        res = await fetchTimed(FREE_ENDPOINT, {
+        res = await apiFetch(FREE_ENDPOINT, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: payload,
@@ -1239,7 +1447,7 @@
       var body = JSON.stringify({ model: model, max_tokens: 8192, system: opts.system, messages: messages, stream: true });
       var res;
       try {
-        res = await fetchTimed(ANTHROPIC_ENDPOINT, {
+        res = await apiFetch(ANTHROPIC_ENDPOINT, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -1275,46 +1483,55 @@
     throw (lastErr || new Error('Claude: no usable model'));
   }
 
-  // OpenCode Zen gateway (keyless "public" bearer). Free models are served here; paid ids may 401/429
-  // without a Zen account. A failed attempt (network/CORS - the gateway answers OPTIONS with 404)
-  // throws and streamReply drops to the free pool + LLM7 backup, so the chat always answers.
+  // OpenCode Zen gateway. Free models answer with the keyless "public" bearer; with a Zen API key
+  // saved in Engine the key goes first (unlocks paid ids like ChatGPT 6.3 Astra) and the public
+  // bearer is still tried if the key is rejected for that model. On the phone the request runs
+  // through OciNative.httpStart (no CORS); a failed attempt throws and streamReply drops to the
+  // free pool + LLM7 backup, so the chat always answers.
   async function callZen(opts) {
     var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), ZEN_CHAR_LIMIT);
     var cands = (opts.candidates && opts.candidates.length ? opts.candidates : [opts.model]).filter(Boolean);
+    var zenKey = String((state.settings && state.settings.zenKey) || '').trim();
+    var auths = zenKey ? [zenKey, 'public'] : ['public'];
     var lastErr = null;
     for (var i = 0; i < cands.length; i++) {
-      throwIfAborted(opts.signal);
       var model = cands[i];
-      var got = false;
-      var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
-      var res;
-      try {
-        res = await fetchTimed(ZEN_ENDPOINT, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'authorization': 'Bearer public' },
-          body: JSON.stringify({ model: model, messages: msgs, stream: true }),
-          cache: 'no-store'
-        }, opts.signal, opts.timeoutMs || 60000);
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        throw new Error('Zen unreachable: ' + (e && e.message ? e.message : e));
-      }
-      if (res.ok) {
+      for (var a = 0; a < auths.length; a++) {
+        throwIfAborted(opts.signal);
+        var got = false;
+        var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
+        var res;
         try {
-          await consumeOpenAiStream(res, emit, opts.signal);
+          res = await apiFetch(ZEN_ENDPOINT, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + auths[a] },
+            body: JSON.stringify({ model: model, messages: msgs, stream: true }),
+            cache: 'no-store'
+          }, opts.signal, opts.timeoutMs || 60000);
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
-          if (got) throw e;
-          lastErr = new Error('Zen stream: ' + shortErr(e));
-          continue;
+          throw new Error('Zen unreachable: ' + (e && e.message ? e.message : e));
         }
-        if (!got) { lastErr = new Error('Zen ' + model + ': empty reply'); continue; }
-        return { model: model };
+        if (res.ok) {
+          try {
+            await consumeOpenAiStream(res, emit, opts.signal);
+          } catch (e) {
+            if (e && e.name === 'AbortError') throw e;
+            if (got) throw e;
+            lastErr = new Error('Zen stream: ' + shortErr(e));
+            break;
+          }
+          if (!got) { lastErr = new Error('Zen ' + model + ': empty reply'); break; }
+          return { model: model };
+        }
+        var info = await readErrorBody(res);
+        lastErr = new Error('Zen ' + res.status + ': ' + info.message);
+        // Model id not served here: move on to the next candidate model.
+        if (res.status === 400 || res.status === 404 || info.code === 'model_unavailable') break;
+        // A saved key that is rejected/limited for this model still gets the keyless public bearer.
+        if (a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
+        throw lastErr;
       }
-      var info = await readErrorBody(res);
-      lastErr = new Error('Zen ' + res.status + ': ' + info.message);
-      if (res.status === 400 || res.status === 404 || info.code === 'model_unavailable') continue;
-      throw lastErr;
     }
     throw (lastErr || new Error('Zen: no usable model'));
   }
@@ -1332,7 +1549,7 @@
       var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
       var res;
       try {
-        res = await fetchTimed(DEEPSEEK_ENDPOINT, {
+        res = await apiFetch(DEEPSEEK_ENDPOINT, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + opts.key },
           body: JSON.stringify({ model: model, messages: msgs, stream: true }),
@@ -1368,7 +1585,7 @@
     var headers = { 'content-type': 'application/json' };
     if (opts.key) headers['authorization'] = 'Bearer ' + opts.key;
     var body = JSON.stringify({ model: opts.model, stream: true, messages: buildOpenAiMessages(opts.messages, opts.system) });
-    var res = await fetchTimed(url, { method: 'POST', headers: headers, body: body, cache: 'no-store' }, opts.signal, opts.timeoutMs || 120000);
+    var res = await apiFetch(url, { method: 'POST', headers: headers, body: body, cache: 'no-store' }, opts.signal, opts.timeoutMs || 120000);
     if (!res.ok) {
       var t = '';
       try { t = await res.text(); } catch (e) {}
@@ -4019,8 +4236,8 @@
     actions.appendChild(button('Download .html', function () {
       saveBlob(art.title, 'text/html', new Blob([art.html], { type: 'text/html;charset=utf-8' })).then(function (ok) { if (ok) toast('Saved ' + art.title + ' to Downloads'); });
     }));
-    var secs = clamp(Number((msg.meta && msg.meta.videoSeconds) || state.settings.videoSeconds) || 6, 2, 30);
-    var recBtn = button('Record ' + secs + 's video', function () {
+    var secs = videoSecsClamp((msg.meta && msg.meta.videoSeconds) || state.settings.videoSeconds);
+    var recBtn = button('Record ' + fmtDur(secs) + ' video', function () {
       startRecording(card, frame, msg, key);
     });
     recBtn.setAttribute('data-rec', '1');
@@ -4095,8 +4312,61 @@
     return card;
   }
 
+  // ------------------------------------------------------------------ v2.7 free video studio presets
+  // Built-in procedural canvas animations - the keyless equivalent of a video model: no API,
+  // no quota, no account. Each preset becomes a normal website artifact card, so the regular
+  // canvas recorder (streamed to the phone, 10-30 min) records and keeps the video.
+  function studioDoc(title, bg, script) {
+    return '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + title + '</title>' +
+      '<style>html,body{margin:0;height:100%;overflow:hidden;background:' + bg + '}canvas{display:block;width:100vw;height:100vh}</style>' +
+      '</head><body><canvas id="c"></canvas><script>\n' + script + '\n<\/script></body></html>';
+  }
+  var VIDEO_PRESET_SCRIPTS = {
+    'neon-tunnel': 'var c=document.getElementById("c"),x=c.getContext("2d"),W=0,H=0,t=0;function rs(){W=c.width=innerWidth;H=c.height=innerHeight}addEventListener("resize",rs);rs();(function f(){t+=0.016;x.fillStyle="rgba(2,4,12,0.28)";x.fillRect(0,0,W,H);var cx=W/2,cy=H/2,R=Math.max(W,H)*0.78;for(var i=0;i<26;i++){var z=((i/26+t*0.22)%1);var r=z*z*R;var a=t*0.9+i*0.42;x.strokeStyle="hsla("+((i*14+t*70)%360)+",100%,"+(55+z*25)+"%,"+(0.85*(1-z))+")";x.lineWidth=1+z*7;x.beginPath();for(var k=0;k<=48;k++){var q=k/48*Math.PI*2;var w=1+0.16*Math.sin(q*6+a*3)*z;var px=cx+Math.cos(q)*r*w,py=cy+Math.sin(q)*r*w;if(k) x.lineTo(px,py);else x.moveTo(px,py)}x.closePath();x.stroke()}requestAnimationFrame(f)})();',
+    'galaxy': 'var c=document.getElementById("c"),x=c.getContext("2d"),W=0,H=0,t=0,P=[];function rs(){W=c.width=innerWidth;H=c.height=innerHeight}addEventListener("resize",rs);rs();for(var i=0;i<900;i++){var arm=i%3,a=Math.random()*Math.PI*2,d=Math.pow(Math.random(),0.6)*Math.min(W,H)*0.46;P.push({a:a,d:d,s:0.4+Math.random()*1.8,v:0.0022+0.003/d,h:(200+i*0.13+arm*40)%360})}var rot=0;(function f(){t+=0.016;rot+=0.002;x.fillStyle="rgba(3,5,14,0.25)";x.fillRect(0,0,W,H);x.globalCompositeOperation="lighter";var cx=W/2,cy=H/2;for(var i=0;i<P.length;i++){var p=P[i];p.a+=p.v;var ang=p.a+rot*8+p.d*2.2;var rr=p.d*(1+0.12*Math.sin(t*0.8+p.d));x.fillStyle="hsla("+p.h+",95%,"+((60+25*Math.sin(p.a))+0)+"%,"+(0.35+0.5*Math.random())+")";x.beginPath();x.arc(cx+Math.cos(ang)*rr,cy+Math.sin(ang)*rr*0.56,p.s,0,Math.PI*2);x.fill()}x.globalCompositeOperation="source-over";requestAnimationFrame(f)})();',
+    'plasma': 'var c=document.getElementById("c"),x=c.getContext("2d"),W=0,H=0,t=0;function rs(){W=c.width=Math.max(160,Math.floor(innerWidth/4));H=c.height=Math.max(120,Math.floor(innerHeight/4))}addEventListener("resize",rs);rs();var img=x.createImageData(W,H);(function f(){t+=0.03;var d=img.data;for(var y=0;y<H;y++){for(var z=0;z<W;z++){var u=z/W*6,v=y/H*6;var p=Math.sin(u+t)+Math.sin(v*1.3-t*0.8)+Math.sin((u+v)*0.9+t*0.6)+Math.sin(Math.sqrt(u*u+v*v)*1.4-t*1.2);var i=(y*W+z)*4;d[i]=128+127*Math.sin(p*0.9);d[i+1]=128+127*Math.sin(p*0.9+2.1);d[i+2]=128+127*Math.sin(p*0.9+4.2);d[i+3]=255}}x.putImageData(img,0,0);requestAnimationFrame(f)})();',
+    'fireworks': 'var c=document.getElementById("c"),x=c.getContext("2d"),W=0,H=0,t=0,B=[];function rs(){W=c.width=innerWidth;H=c.height=innerHeight}addEventListener("resize",rs);rs();function boom(){var bx=W*(0.15+Math.random()*0.7),by=H*(0.12+Math.random()*0.4),h=Math.floor(Math.random()*360),n=70+Math.floor(Math.random()*50);for(var i=0;i<n;i++){var a=Math.random()*Math.PI*2,sp=1+Math.random()*6;B.push({x:bx,y:by,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,h:h,l:1})}}(function f(){t+=0.016;x.fillStyle="rgba(1,2,8,0.22)";x.fillRect(0,0,W,H);if(B.length<420&&Math.random()<0.045)boom();x.globalCompositeOperation="lighter";for(var i=B.length-1;i>=0;i--){var b=B[i];b.x+=b.vx;b.y+=b.vy;b.vy+=0.045;b.vx*=0.985;b.vy*=0.985;b.l-=0.008;if(b.l<=0||b.y>H+20){B.splice(i,1);continue}x.fillStyle="hsla("+b.h+",100%,65%,"+b.l+")";x.beginPath();x.arc(b.x,b.y,1.2+1.7*b.l,0,Math.PI*2);x.fill()}x.globalCompositeOperation="source-over";requestAnimationFrame(f)})();'
+  };
+  var VIDEO_PRESETS = [
+    { key: 'neon-tunnel', label: 'Neon tunnel', title: 'neon tunnel', bg: '#02040c' },
+    { key: 'galaxy', label: 'Particle galaxy', title: 'particle galaxy', bg: '#03050e' },
+    { key: 'plasma', label: 'Plasma waves', title: 'plasma waves', bg: '#000000' },
+    { key: 'fireworks', label: 'Fireworks', title: 'fireworks', bg: '#010208' }
+  ];
+  function videoPresetHtml(key) {
+    for (var i = 0; i < VIDEO_PRESETS.length; i++) {
+      if (VIDEO_PRESETS[i].key === key && VIDEO_PRESET_SCRIPTS[key]) return studioDoc(VIDEO_PRESETS[i].title, VIDEO_PRESETS[i].bg, VIDEO_PRESET_SCRIPTS[key]);
+    }
+    return '';
+  }
+  function launchVideoPreset(key) {
+    var html = videoPresetHtml(key);
+    if (!html) return;
+    var preset = VIDEO_PRESETS.filter(function (p) { return p.key === key; })[0] || { key: key, label: key };
+    var chat = activeChat();
+    if (!chat) {
+      chat = { id: uid('c'), title: 'Video studio - ' + preset.label, created: Date.now(), updated: Date.now(), messages: [] };
+      state.chats.unshift(chat);
+      state.activeChatId = chat.id;
+    }
+    var secs = videoSecsClamp(state.settings.videoSeconds);
+    var msg = {
+      id: uid('m'), role: 'assistant', at: Date.now(),
+      text: 'Video studio preset: **' + preset.label + '**\n\n```html title=' + preset.key + '.html\n' + html + '\n```\n\nRecording ' + fmtDur(secs) + ' (streamed to the phone) - keep the app open.',
+      meta: { model: 'video-studio', videoSeconds: secs }
+    };
+    chat.messages.push(msg);
+    chat.updated = Date.now();
+    saveState();
+    showView('chat');
+    renderChat();
+    setTimeout(function () { autoRecordVideo(chat, msg); }, 700);
+  }
+
   // ------------------------------------------------------------------ canvas video recording
-  async function recordCanvas(frame, secs) {
+  async function recordCanvas(frame, secs, hooks) {
+    hooks = hooks || {};
     var doc = null;
     var win = null;
     try {
@@ -4117,26 +4387,84 @@
     }
     var rec;
     try {
-      rec = mime ? new MR(stream, { mimeType: mime, videoBitsPerSecond: 8000000 }) : new MR(stream);
+      rec = mime ? new MR(stream, { mimeType: mime, videoBitsPerSecond: VIDEO_BITRATE }) : new MR(stream, { videoBitsPerSecond: VIDEO_BITRATE });
     } catch (e) {
-      rec = new MR(stream);
-      mime = rec.mimeType || '';
+      try { rec = mime ? new MR(stream, { mimeType: mime }) : new MR(stream); } catch (e2) { rec = new MR(stream); }
+      mime = rec.mimeType || mime || '';
+    }
+    var type = String(mime || rec.mimeType || 'video/webm').split(';')[0];
+    var ext = type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+    var baseName = (hooks.baseName || ('video-' + Date.now().toString(36))) + '.' + ext;
+    // v2.7: on the phone every timeslice chunk is written straight to attachDir through
+    // OciNative.recordStart/recordChunk/recordEnd - memory holds at most one ~2 s chunk even
+    // for a 30-minute clip. Without the native slot (browser PWA) chunks stay in memory.
+    var n = native();
+    var nativeId = '';
+    if (n && typeof n.recordStart === 'function') {
+      try { var nid = n.recordStart(baseName, type, 'video'); if (nid) nativeId = nid; } catch (e) {}
     }
     var chunks = [];
-    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    var writeChain = Promise.resolve();
+    var writeFailed = '';
+    var encodeB64 = function (blob) {
+      return blob.arrayBuffer().then(function (ab) {
+        var buf = new Uint8Array(ab);
+        var bin = '';
+        for (var o = 0; o < buf.length; o += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(o, Math.min(buf.length, o + 0x8000)));
+        return btoa(bin);
+      });
+    };
+    rec.ondataavailable = function (e) {
+      var data = e && e.data;
+      if (!data || !data.size) return;
+      if (!nativeId) { chunks.push(data); return; }
+      writeChain = writeChain.then(function () {
+        if (writeFailed) return '';
+        return encodeB64(data);
+      }).then(function (b64) {
+        if (!b64 || writeFailed) return;
+        var okc = false;
+        try { okc = !!n.recordChunk(nativeId, b64); } catch (err) { writeFailed = shortErr(err); return; }
+        if (!okc) writeFailed = 'phone storage refused a chunk (500 MB cap or low disk)';
+      }).catch(function (err) { if (!writeFailed) writeFailed = shortErr(err); });
+    };
     var stopped = new Promise(function (res, rej) {
       rec.onstop = function () { res(); };
       rec.onerror = function () { rej(new Error('recorder error')); };
     });
-    rec.start(250);
-    await sleep(secs * 1000);
+    try { rec.start(2000); } catch (e) {
+      try { rec.start(); } catch (e2) {
+        try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e3) {}
+        if (nativeId) { try { n.recordEnd(nativeId); } catch (e4) {} }
+        throw e2;
+      }
+    }
+    var startedAt = Date.now();
+    var endAt = startedAt + secs * 1000;
+    while (Date.now() < endAt && !writeFailed) {
+      await sleep(Math.min(500, Math.max(40, endAt - Date.now())));
+      if (hooks.onTick) { try { hooks.onTick(Math.min(secs, (Date.now() - startedAt) / 1000)); } catch (e) {} }
+    }
     try { if (rec.state !== 'inactive') rec.stop(); } catch (e) {}
     await stopped;
     try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-    var type = String(mime || rec.mimeType || 'video/webm').split(';')[0];
+    await writeChain;
+    if (writeFailed) {
+      if (nativeId) { try { n.recordEnd(nativeId); } catch (e) {} }
+      throw new Error(writeFailed);
+    }
+    if (nativeId) {
+      var raw = '';
+      try { raw = n.recordEnd(nativeId); } catch (e) {}
+      if (!raw) throw new Error('could not finalize the video file on the phone');
+      var ref = null;
+      try { ref = JSON.parse(raw); } catch (e) {}
+      if (!ref || !ref.id) throw new Error('video store returned no file');
+      return { ref: ref, mime: ref.mime || type, ext: ext, name: ref.name || baseName, size: Number(ref.size) || 0 };
+    }
     var blob = new Blob(chunks, { type: type });
     if (!blob.size) throw new Error('the recorder produced an empty file');
-    return { blob: blob, mime: type, ext: type.indexOf('mp4') >= 0 ? 'mp4' : 'webm' };
+    return { blob: blob, mime: type, ext: ext, name: baseName, size: blob.size };
   }
 
   function ensurePreviewVisible(card) {
@@ -4151,41 +4479,62 @@
   async function startRecording(card, frame, msg, key) {
     var btn = card.querySelector('button[data-rec]');
     if (!btn || btn.disabled) return;
-    var secs = clamp(Number((msg.meta && msg.meta.videoSeconds) || state.settings.videoSeconds) || 6, 2, 30);
+    var secs = videoSecsClamp((msg.meta && msg.meta.videoSeconds) || state.settings.videoSeconds);
     btn.disabled = true;
     var oldLabel = btn.textContent;
-    btn.textContent = 'Recording…';
+    btn.textContent = 'Recording...';
     var out = card.querySelector('.art-record-out');
     out.innerHTML = '';
     var prog = el('div', 'art-progress');
-    prog.textContent = 'Recording 0 / ' + secs + 's - keep the app open';
+    prog.textContent = 'Recording 0:00 / ' + fmtClock(secs * 1000) + ' - keep the app open';
     out.appendChild(prog);
-    var started = Date.now();
-    var timer = setInterval(function () {
-      prog.textContent = 'Recording ' + Math.min(secs, (Date.now() - started) / 1000).toFixed(1) + ' / ' + secs + 's - keep the app open';
-    }, 150);
+    var baseName = 'video-' + shortHash(msg.id + ':' + key + ':' + Date.now());
     try {
       ensurePreviewVisible(card);
       await sleep(420);
-      var result = await recordCanvas(frame, secs);
-      var rname = 'video-' + shortHash(msg.id + ':' + key + ':' + Date.now()) + '.' + result.ext;
-      clearInterval(timer);
-      prog.textContent = 'Saving video on the phone…';
-      var stored = await persistRecording(msg, key, result.blob, result.mime, result.ext, rname);
-      var rec = stored.rec;
+      var result = await recordCanvas(frame, secs, {
+        baseName: baseName,
+        onTick: function (elapsed) {
+          prog.textContent = 'Recording ' + fmtClock(elapsed * 1000) + ' / ' + fmtClock(secs * 1000) +
+            ' (' + Math.round(elapsed / Math.max(1, secs) * 100) + '%) - keep the app open';
+        }
+      });
+      var rname = result.name || (baseName + '.' + (result.ext || 'webm'));
+      prog.textContent = 'Saving video on the phone...';
+      var rec, persisted;
+      if (result.ref && result.ref.id) {
+        // v2.7 native streaming path: the file is already in attachDir; only meta + cache change.
+        var metaRef = {
+          id: result.ref.id,
+          name: result.ref.name || rname,
+          mime: result.ref.mime || result.mime,
+          ext: result.ext || (String(result.mime || '').indexOf('mp4') >= 0 ? 'mp4' : 'webm'),
+          size: Number(result.ref.size) || 0,
+          native: true
+        };
+        var prevRef = savedRecordingRef(msg, key);
+        storeRecordingRef(msg, key, metaRef);
+        var nRec = native();
+        if (prevRef && prevRef.id && prevRef.id !== metaRef.id && nRec && nRec.removeAttachments) { try { nRec.removeAttachments(prevRef.id); } catch (e) {} }
+        rec = recFromRef(metaRef, key);
+        persisted = true;
+      } else {
+        var stored = await persistRecording(msg, key, result.blob, result.mime, result.ext, rname);
+        rec = stored.rec;
+        persisted = stored.persisted;
+      }
       recordings.set(recordingKey(msg, key), rec);
       out.innerHTML = '';
       out.appendChild(buildVideoResult(rec));
-      toast('Video ready (' + secs + 's ' + result.ext.toUpperCase() + ')' + (stored.persisted ? ' - kept on the phone' : ' - save it before closing the app') + ' - tap Download video to save');
+      toast('Video ready (' + fmtClock(secs * 1000) + ' ' + (result.ext || 'webm').toUpperCase() + ')' + (persisted ? ' - kept on the phone' : ' - save it before closing the app') + ' - tap Download video to save');
     } catch (e) {
       out.innerHTML = '';
       var err = el('div', 'art-error');
       err.textContent = 'Record failed: ' + shortErr(e);
       out.appendChild(err);
     } finally {
-      clearInterval(timer);
       btn.disabled = false;
-      btn.textContent = oldLabel || ('Record ' + secs + 's video');
+      btn.textContent = oldLabel || ('Record ' + fmtDur(secs) + ' video');
     }
   }
 
@@ -4445,12 +4794,46 @@
     await refreshBridgeStatus();
   }
 
+  // ------------------------------------------------------------------ v2.7 theme (dark black / light)
+  function currentTheme() {
+    return (state && state.settings && state.settings.theme === 'light') ? 'light' : 'dark';
+  }
+  function applyTheme() {
+    var theme = currentTheme();
+    try {
+      if (typeof document === 'undefined' || !document.documentElement) return;
+      document.documentElement.setAttribute('data-theme', theme);
+      var meta = document.getElementById('themeColor');
+      if (meta) meta.setAttribute('content', theme === 'light' ? '#f2f5fb' : '#000000');
+      var tb = document.getElementById('themeBtn');
+      if (tb) {
+        tb.innerHTML = theme === 'light' ? '&#9790;' : '&#9788;';
+        tb.setAttribute('aria-label', theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme');
+        tb.setAttribute('title', theme === 'light' ? 'Switch to dark (black) theme' : 'Switch to light theme');
+      }
+    } catch (e) {}
+  }
+  function toggleTheme() {
+    state.settings.theme = currentTheme() === 'light' ? 'dark' : 'light';
+    applyTheme();
+    saveState();
+    toast(state.settings.theme === 'light' ? 'Light theme' : 'Dark theme (black)');
+    try { if (dom.engine && !dom.viewEngine.classList.contains('hidden')) renderEngine(); } catch (e) {}
+  }
+  function setTheme(theme) {
+    state.settings.theme = theme === 'light' ? 'light' : 'dark';
+    applyTheme();
+    saveState();
+    try { if (dom.engine) renderEngine(); } catch (e) {}
+  }
+
   function renderEngine() {
     if (!dom.engine) return;
     stopBridgePoll();
     var s = state.settings;
     var online = (typeof navigator === 'undefined' || navigator.onLine !== false);
-    var secsOpts = [4, 6, 8, 10, 15].map(function (n) { return '<option value="' + n + '"' + (Number(s.videoSeconds) === n ? ' selected' : '') + '>' + n + ' seconds</option>'; }).join('');
+    var secsOpts = [600, 900, 1200, 1800].map(function (n) { return '<option value="' + n + '"' + (Number(s.videoSeconds) === n ? ' selected' : '') + '>' + fmtDur(n) + (n === VIDEO_DEFAULT_SECONDS ? ' (default)' : '') + '</option>'; }).join('');
+    var presetBtns = VIDEO_PRESETS.map(function (p) { return '<button class="btn" type="button" data-vpreset="' + p.key + '">' + esc(p.label) + '</button>'; }).join('');
     var bstate = window.__ociBridgeState || {};
     var bridgeAutoNow = !!bstate.autoRotate;
     var bridgeEveryNow = Number(bstate.autoRotateEverySec) || 0;
@@ -4473,7 +4856,16 @@
         '<div class="kv"><span>Routing</span><b>31 models · free pool + Zen</b></div>' +
         '<div class="kv"><span>Text pool</span><b>openai-fast · unlimited</b></div>' +
         '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + '</b></div>' +
-        '<div class="kv"><span>Video</span><b>recorded here from canvas, kept on the phone</b></div>' +
+        '<div class="kv"><span>Video</span><b>recorded here from canvas 10-30 min, kept on the phone</b></div>' +
+        '<div class="kv"><span>Theme</span><b>' + (s.theme === 'light' ? 'light' : 'dark (black)') + '</b></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Appearance</div>' +
+        '<div class="card-sub">Dark is true black (#000, OLED-friendly). Light is a bright theme with dark text. The sun/moon button in the top bar toggles it from anywhere.</div>' +
+        '<div class="row">' +
+          '<button id="themeDarkBtn" class="btn' + (s.theme !== 'light' ? ' primary' : '') + '" type="button">Dark (black)</button>' +
+          '<button id="themeLightBtn" class="btn' + (s.theme === 'light' ? ' primary' : '') + '" type="button">Light</button>' +
+        '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Claude - Anthropic API key</div>' +
@@ -4490,6 +4882,14 @@
         '<input id="setDeepseekKey" class="field" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" value="' + esc(s.deepseekKey || '') + '">' +
         '<div class="row"><button id="saveDeepseek" class="btn primary" type="button">Save key</button><button id="clearDeepseek" class="btn" type="button">Remove</button></div>' +
         '<div class="card-status' + (s.deepseekKey ? ' ok' : '') + '" id="deepseekStatus">' + (s.deepseekKey ? 'Key saved - DeepSeek models call DeepSeek directly.' : 'No key - DeepSeek models try Zen, then the free pool.') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">OpenCode Zen - API key (optional)</div>' +
+        '<div class="card-sub">The non-free models (ChatGPT 6.3 Astra, GPT-6, Sol, DeepSeek V4 Pro...) ask opencode.ai/zen through the app\'s native bridge, so WebView CORS never blocks them. With no key the app sends the keyless public bearer (free Zen models) and falls back to the free pool. With a Zen API key saved, your key is tried first for every Zen model and the public bearer is still kept as the fallback.</div>' +
+        '<label class="field-label" for="setZenKey">Zen API key</label>' +
+        '<input id="setZenKey" class="field" type="password" placeholder="Zen API key" autocomplete="off" spellcheck="false" value="' + esc(s.zenKey || '') + '">' +
+        '<div class="row"><button id="saveZenKey" class="btn primary" type="button">Save key</button><button id="clearZenKey" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + (s.zenKey ? ' ok' : '') + '" id="zenStatus">' + (s.zenKey ? 'Key saved - Zen models use your key first, then the public bearer.' : 'No key - free Zen models use the public bearer; paid models fall back to the free pool.') + '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Custom OpenAI-compatible API</div>' +
@@ -4512,10 +4912,13 @@
         '<div class="card-status' + (s.pollinationsKey ? ' ok' : '') + '">' + (s.pollinationsKey ? 'Key saved - generated images use gen.pollinations.ai.' : 'No key - generated images use the free tier (1 image / 45 s per network).') + '</div>' +
       '</div>' +
       '<div class="card">' +
-        '<div class="card-title">Video recording</div>' +
-        '<div class="card-sub">Website cards record the page\'s &lt;canvas&gt; animation for this long into a video (MP4 when the WebView supports it, otherwise WebM), shown inline, kept on the phone, and saved to Downloads.</div>' +
+        '<div class="card-title">Video recording - 10 to 30 minutes</div>' +
+        '<div class="card-sub">Website and studio cards record the page\'s &lt;canvas&gt; animation for the chosen length (10, 15, 20 or 30 minutes; MP4 when the WebView supports it, otherwise WebM). On the phone every 2-second chunk streams straight into app storage, so 30 minutes never sits in memory. The result is shown inline, kept on the phone and saved to Downloads.</div>' +
         '<label class="field-label" for="setVideoSecs">Length</label>' +
         '<select id="setVideoSecs" class="field">' + secsOpts + '</select>' +
+        '<label class="field-label">Free video studio presets (no model, no API key)</label>' +
+        '<div class="row" id="videoPresets">' + presetBtns + '</div>' +
+        '<div class="card-status">Free video creation: tap a preset to render and record it right now, or ask any free chat model for a video/animation - it writes the canvas animation and the app records it for the length above. Keyless AI video generators are not reachable (all probed services require a paid key), so these built-in procedural templates are the free video models here.</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Bridge server - image proxy + IP rotation (optional)</div>' +
@@ -4569,6 +4972,29 @@
       updateComposer();
       toast('DeepSeek key removed - DeepSeek models now try Zen, then the free pool');
     });
+    $('saveZenKey').addEventListener('click', function () {
+      state.settings.zenKey = String($('setZenKey').value || '').trim();
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast(state.settings.zenKey ? 'Zen key saved - tried first for every Zen model' : 'Zen key removed - keyless public bearer only');
+    });
+    $('clearZenKey').addEventListener('click', function () {
+      state.settings.zenKey = '';
+      saveState();
+      renderEngine();
+      updateComposer();
+      toast('Zen key removed - keyless public bearer only');
+    });
+    $('themeDarkBtn').addEventListener('click', function () { setTheme('dark'); });
+    $('themeLightBtn').addEventListener('click', function () { setTheme('light'); });
+    var vpWrap = $('videoPresets');
+    if (vpWrap) {
+      var vpBtns = vpWrap.querySelectorAll('button[data-vpreset]');
+      for (var vi = 0; vi < vpBtns.length; vi++) {
+        (function (b) { b.addEventListener('click', function () { launchVideoPreset(b.getAttribute('data-vpreset')); }); })(vpBtns[vi]);
+      }
+    }
     $('saveCustom').addEventListener('click', function () {
       var base = String($('setCustomBase').value || '').trim();
       if (base && !/^https?:\/\//i.test(base)) base = 'https://' + base;
@@ -4581,9 +5007,9 @@
       toast(state.settings.customBase && state.settings.customModel ? 'Custom endpoint saved' : 'Custom endpoint cleared');
     });
     $('setVideoSecs').addEventListener('change', function () {
-      state.settings.videoSeconds = clamp(Number($('setVideoSecs').value) || 6, 2, 30);
+      state.settings.videoSeconds = videoSecsClamp($('setVideoSecs').value);
       saveState();
-      toast('Video length: ' + state.settings.videoSeconds + 's');
+      toast('Video length: ' + fmtDur(state.settings.videoSeconds));
     });
     $('savePollKey').addEventListener('click', function () {
       state.settings.pollinationsKey = String($('setPollinationsKey').value || '').trim();
@@ -4741,8 +5167,13 @@
     assistant.meta.wantImage = wantImage;
     assistant.meta.wantVideo = wantVideo;
     if (wantVideo) {
+      // "30 minute video" / "15 min" / "900 seconds" -> clamped to the 10-30 minute range.
+      var minMatch = /(\d+)\s*(?:m\b|mins?\b|minutes?\b)/i.exec(text);
       var secMatch = /(\d+)\s*(?:s\b|secs?\b|seconds?\b)/i.exec(text);
-      if (secMatch) assistant.meta.videoSeconds = clamp(Number(secMatch[1]), 2, 30);
+      var reqSecs = 0;
+      if (minMatch) reqSecs = Number(minMatch[1]) * 60;
+      else if (secMatch) reqSecs = Number(secMatch[1]);
+      if (reqSecs > 0) assistant.meta.videoSeconds = clamp(reqSecs, VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS);
     }
 
     try {
@@ -5167,6 +5598,8 @@
     dom.modelChip.addEventListener('click', openModelSheet);
     if (dom.agentChip) dom.agentChip.addEventListener('click', openAgentSheet);
     dom.netPill.addEventListener('click', function () { switchTab('engine'); });
+    var themeBtn = document.getElementById('themeBtn');
+    if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
     var tabs = dom.tabbar.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
       (function (tab) { tab.addEventListener('click', function () { switchTab(tab.getAttribute('data-tab')); }); })(tabs[i]);
@@ -5190,6 +5623,7 @@
     if (!document.getElementById('messages')) return;
     cacheDom();
     state = loadState();
+    applyTheme();
     wireUi();
     renderNet();
     showView('chats');
@@ -5212,6 +5646,11 @@
       buildOpenAiMessages: buildOpenAiMessages, consumeOpenAiStream: consumeOpenAiStream, consumeAnthropicStream: consumeAnthropicStream,
       callFree: callFree, callLlm7: callLlm7, callClaude: callClaude, callZen: callZen, callDeepSeek: callDeepSeek, callCustom: callCustom, fetchTimed: fetchTimed,
       streamReply: streamReply, modelLabel: modelLabel, modelSub: modelSub, providersWithModels: providersWithModels, modelsForProvider: modelsForProvider, providerRank: providerRank,
+      // v2.7: native HTTP bridge, theme, video length + studio
+      nativeHttpFetch: nativeHttpFetch, nativeHttpAvailable: nativeHttpAvailable, apiFetch: apiFetch,
+      videoSecsClamp: videoSecsClamp, fmtDur: fmtDur, currentTheme: currentTheme, applyTheme: applyTheme, toggleTheme: toggleTheme, setTheme: setTheme,
+      VIDEO_MIN_SECONDS: VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS: VIDEO_MAX_SECONDS, VIDEO_DEFAULT_SECONDS: VIDEO_DEFAULT_SECONDS, VIDEO_BITRATE: VIDEO_BITRATE,
+      VIDEO_PRESETS: VIDEO_PRESETS, videoPresetHtml: videoPresetHtml, launchVideoPreset: launchVideoPreset, recordCanvas: recordCanvas,
       chatTranscript: chatTranscript, APP_VERSION: APP_VERSION,
       ZEN_ENDPOINT: ZEN_ENDPOINT, DEEPSEEK_ENDPOINT: DEEPSEEK_ENDPOINT, ZEN_CHAR_LIMIT: ZEN_CHAR_LIMIT,
       LLM7_ENDPOINT: LLM7_ENDPOINT, LLM7_MODELS: LLM7_MODELS, MODELS: MODELS, SYSTEM_PROMPT: SYSTEM_PROMPT,
