@@ -1,4 +1,23 @@
 // OpenCode Infinite - standalone on-phone client (runs inside the Android WebView from bundled assets).
+// v2.9:
+//  - live catalog: GET https://opencode.ai/zen/v1/models (145 models) merged over the bundled 97 chat
+//    entries. New chat ids join the picker with real context/cost/surface; image, video, speech,
+//    transcription, embedding and decision models feed the new Media screen and the health tests.
+//    The last good snapshot is cached on the phone (oci_zen_catalog_v1) so a reboot stays current.
+//  - Media screen (Image / Video / Audio): real gateway calls built from each model's catalog `api`
+//    block (base_url + path) - GPT Image 2.5 Sunburst, Nano Banana 3, Seedream 5.5, Grok Imagine,
+//    MiniMax H3 Image, Muse Image 2 plus a keyless Pollinations Flux entry; Veo 3.1, Seedance 2.5,
+//    MiniMax H3, Grok Imagine Video, Muse Video, Gemini Omni; Kokoro / Sonic / Grok TTS / Gemini TTS /
+//    Voxtral speech. Binary native HTTP bridge (OciNative.httpStartBin -> window.__ociNativeBin*).
+//  - explicit-notice fallback: when the picked model fails on quota/key/transport/timeout the app may
+//    try the ordered fallback chain (default GPT -> Claude -> Gemini -> DeepSeek -> Nemotron free ->
+//    Pollinations -> local Ollama). The bubble names the real model that answered and why the picked
+//    one failed - never silent, never a different label for the same answer.
+//  - local unlimited models: Ollama GET /api/tags + POST /api/chat NDJSON streaming, any LAN or
+//    on-device endpoint; ids appear in the picker under "Local · Ollama".
+//  - encrypted credential vault: provider keys move into Android Keystore AES-GCM (OciNative.vaultPut
+//    / vaultGet) instead of localStorage; the browser build keeps localStorage and says so.
+//  - usage dashboard, real model health pings, optional PIN app lock, account card (contact email).
 // v2.8:
 //  - real-model catalog built from the live Zen list (https://opencode.ai/zen/v1/models): 92 chat models
 //    from OpenAI, Anthropic, Google, xAI, DeepSeek, Qwen, Z.ai, Moonshot, MiniMax, Mistral, Meta, NVIDIA,
@@ -65,10 +84,20 @@
   var XAI_ENDPOINT = 'https://api.x.ai/v1/chat/completions';
   var GEMINI_ENDPOINT_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
   var ZEN_ENDPOINT = 'https://opencode.ai/zen/v1/chat/completions';
+  var ZEN_MODELS_ENDPOINT = 'https://opencode.ai/zen/v1/models';
+  var ZEN_BASE = 'https://opencode.ai/zen/v1';
+  var CATALOG_KEY = 'oci_zen_catalog_v1';
+  var CONTACT_EMAIL = 'konguw345@gmail.com';
   var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   var FREE_CHAR_LIMIT = 14500;
   var ZEN_CHAR_LIMIT = 60000;
-  var APP_VERSION = '2.8';
+  var APP_VERSION = '2.9';
+  // v2.9 secrets that live in the encrypted native vault (Android Keystore AES-GCM) when available.
+  var SECRET_KEYS = ['anthropicKey', 'openaiKey', 'geminiKey', 'xaiKey', 'deepseekKey', 'zenKey', 'customKey', 'pollinationsKey'];
+  // v2.9 explicit-notice fallback order. 'local' = first discovered Ollama model.
+  var DEFAULT_FALLBACK_CHAIN = ['gpt-6.3-astra', 'claude-sonnet-5-6', 'gemini-3.8-flash', 'deepseek-v4.1-flash', 'nemotron-3.5-lightning-free', 'openai-fast', 'local'];
+  var USAGE_MAX = 500;
+  var MEDIA_MAX = 40;
   var VIDEO_MIN_SECONDS = 600;      // 10 minutes
   var VIDEO_MAX_SECONDS = 1800;     // 30 minutes
   var VIDEO_DEFAULT_SECONDS = 600;  // 10 minutes
@@ -278,10 +307,13 @@
     llm7: 'LLM7 (free tier)', opencode: 'OpenCode (free)', qwen: 'Qwen \u00b7 Alibaba', zai: 'GLM \u00b7 Z.ai',
     moonshot: 'Kimi \u00b7 Moonshot', minimax: 'MiniMax', mistral: 'Mistral', meta: 'Muse \u00b7 Meta',
     nvidia: 'Nemotron \u00b7 NVIDIA', tencent: 'Hy \u00b7 Tencent', xiaomi: 'MiMo \u00b7 Xiaomi',
-    amazon: 'Amazon', recursive: 'Flint \u00b7 Recursive', custom: 'Custom'
+    amazon: 'Amazon', recursive: 'Flint \u00b7 Recursive', custom: 'Custom',
+    bytedance: 'Seedance \u00b7 ByteDance', hexgrad: 'Kokoro', cartesia: 'Sonic \u00b7 Cartesia', cohere: 'Cohere',
+    voyage: 'Voyage', baai: 'BAAI', typesafe: 'Jev \u00b7 TypeSafe', ollama: 'Local \u00b7 Ollama', other: 'Other'
   };
-  var PROVIDER_ORDER = ['openai', 'anthropic', 'google', 'xai', 'deepseek', 'pollinations', 'llm7', 'opencode',
-    'qwen', 'zai', 'moonshot', 'minimax', 'mistral', 'meta', 'nvidia', 'tencent', 'xiaomi', 'amazon', 'recursive', 'custom'];
+  var PROVIDER_ORDER = ['openai', 'anthropic', 'google', 'xai', 'deepseek', 'pollinations', 'llm7', 'opencode', 'ollama',
+    'qwen', 'zai', 'moonshot', 'minimax', 'mistral', 'meta', 'nvidia', 'tencent', 'xiaomi', 'amazon', 'recursive',
+    'bytedance', 'hexgrad', 'cartesia', 'cohere', 'voyage', 'baai', 'typesafe', 'other', 'custom'];
   var DEFAULT_MODEL = 'openai-fast';
 
   // ------------------------------------------------------------------ utils
@@ -395,14 +427,19 @@
   // ------------------------------------------------------------------ storage
   function defaultState() {
     return {
-      v: 1,
+      v: 2,
       chats: [],
       activeChatId: null,
       model: DEFAULT_MODEL,
+      usage: [],
+      media: [],
       settings: {
         anthropicKey: '', openaiKey: '', geminiKey: '', xaiKey: '', deepseekKey: '', zenKey: '',
         customBase: '', customKey: '', customModel: '',
-        pollinationsKey: '', bridgeBase: '', bridgeCode: '', videoSeconds: VIDEO_DEFAULT_SECONDS, theme: 'dark'
+        pollinationsKey: '', bridgeBase: '', bridgeCode: '', videoSeconds: VIDEO_DEFAULT_SECONDS, theme: 'dark',
+        ollamaBase: '', ollamaModels: [],
+        fallbackEnabled: true, fallbackChain: DEFAULT_FALLBACK_CHAIN.slice(),
+        pinHash: '', pinSalt: '', catalogAt: 0
       }
     };
   }
@@ -445,13 +482,43 @@
     var rawModel = MODEL_ALIASES[raw.model] || raw.model;
     if (rawModel && MODELS[rawModel]) s.model = rawModel;
     if (raw.settings && typeof raw.settings === 'object') {
-      ['anthropicKey', 'openaiKey', 'geminiKey', 'xaiKey', 'deepseekKey', 'zenKey', 'customBase', 'customKey', 'customModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode'].forEach(function (k) {
+      ['anthropicKey', 'openaiKey', 'geminiKey', 'xaiKey', 'deepseekKey', 'zenKey', 'customBase', 'customKey', 'customModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode', 'ollamaBase', 'pinHash', 'pinSalt'].forEach(function (k) {
         if (typeof raw.settings[k] === 'string') s.settings[k] = raw.settings[k];
       });
       s.settings.bridgeBase = String(s.settings.bridgeBase || '').trim();
       s.settings.bridgeCode = String(s.settings.bridgeCode || '').trim();
+      s.settings.ollamaBase = String(s.settings.ollamaBase || '').trim().replace(/\/+$/, '');
       s.settings.theme = raw.settings.theme === 'light' ? 'light' : 'dark';
       if (raw.settings.videoSeconds != null) s.settings.videoSeconds = clamp(raw.settings.videoSeconds, VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS);
+      if (Array.isArray(raw.settings.ollamaModels)) {
+        s.settings.ollamaModels = raw.settings.ollamaModels.filter(function (x) { return typeof x === 'string' && x.trim(); }).map(function (x) { return x.trim(); }).slice(0, 60);
+      }
+      if (raw.settings.fallbackEnabled === false) s.settings.fallbackEnabled = false;
+      if (Array.isArray(raw.settings.fallbackChain)) {
+        var fc = raw.settings.fallbackChain.filter(function (x) { return typeof x === 'string' && x.trim(); }).map(function (x) { return x.trim(); });
+        if (fc.length) s.settings.fallbackChain = fc.slice(0, 12);
+      }
+      if (raw.settings.catalogAt != null) s.settings.catalogAt = Number(raw.settings.catalogAt) || 0;
+    }
+    if (Array.isArray(raw.usage)) {
+      s.usage = raw.usage.filter(function (u) { return u && typeof u === 'object'; }).slice(-USAGE_MAX).map(function (u) {
+        return {
+          t: Number(u.t) || 0, model: String(u.model || ''), provider: String(u.provider || ''), ok: u.ok !== false,
+          ms: Math.max(0, Number(u.ms) || 0), chars: Math.max(0, Number(u.chars) || 0),
+          via: String(u.via || ''), err: String(u.err || '').slice(0, 160), fallback: !!u.fallback
+        };
+      });
+    }
+    if (Array.isArray(raw.media)) {
+      s.media = raw.media.filter(function (m) { return m && typeof m === 'object' && m.id && m.kind; }).slice(0, MEDIA_MAX).map(function (m) {
+        var out = {
+          id: String(m.id), kind: String(m.kind), model: String(m.model || ''), label: String(m.label || ''),
+          prompt: String(m.prompt || '').slice(0, 600), at: Number(m.at) || Date.now(),
+          native: !!m.native, refId: String(m.refId || m.id), mime: String(m.mime || 'application/octet-stream'),
+          ext: String(m.ext || 'bin').replace(/[^a-z0-9]/gi, '').slice(0, 8), size: Math.max(0, Number(m.size) || 0)
+        };
+        return out;
+      });
     }
     s.chats = s.chats.map(function (c) {
       if (!c || typeof c !== 'object') return null;
@@ -487,11 +554,20 @@
     return s;
   }
   function loadState() {
+    var s = null;
     try {
       var raw = localStorage.getItem(STORE_KEY);
-      if (raw) return normalizeState(JSON.parse(raw));
+      if (raw) s = normalizeState(JSON.parse(raw));
     } catch (e) {}
-    return defaultState();
+    if (!s) s = defaultState();
+    // v2.9: on the APK the provider keys live in the Android Keystore vault (OciNative.vaultGet),
+    // not in localStorage - overlay them after the JSON state loads.
+    if (vaultAvailable()) {
+      state = s;
+      vaultLoadSecrets();
+      s = state;
+    }
+    return s;
   }
   var quotaWarned = false;
   function shedThumbs() {
@@ -511,18 +587,20 @@
   }
   function saveState() {
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify(state));
+      localStorage.setItem(STORE_KEY, JSON.stringify(vaultAvailable() ? vaultSealState() : state));
       return true;
     } catch (e) {
       // Phone storage quota hit: shed attachment preview thumbnails first (text stays), retry once.
       if (shedThumbs()) {
-        try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); return true; } catch (e2) {}
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(vaultAvailable() ? vaultSealState() : state)); return true; } catch (e2) {}
       }
       if (!quotaWarned) { quotaWarned = true; toast('Phone storage is full - delete old chats'); }
       return false;
     }
   }
-  function saveStateQuiet() { try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) {} }
+  function saveStateQuiet() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(vaultAvailable() ? vaultSealState() : state)); } catch (e) {}
+  }
 
   // ------------------------------------------------------------------ fences + markdown
   function parseFenceInfo(s) {
@@ -1832,17 +1910,64 @@
           throw new Error(cfg.label + ' (' + cfg.id + ') on OpenCode Zen free: ' + shortErr(e));
         }
       }
-      if (k === 'zen') {
-        if (!zenKey) throw new Error(cfg.label + ' (' + cfg.id + ') needs an OpenCode Zen API key - add it in Engine.');
-        setStatus('Asking OpenCode Zen \u00b7 ' + cfg.id + '.');
+      if (k === 'catalog') {
+        var cmeta = CATALOG_META[cfg.id] || {};
+        var cbase = String(cmeta.base || '');
+        var cpath = String(cmeta.path || '');
+        var csurf = String(cmeta.surface || cfg.api || 'chat-completions');
+        if (!cbase) {
+          var rawCat = ZEN_CATALOG[cfg.id];
+          var cap = rawCat ? catalogApiOf(rawCat, csurf) : null;
+          if (cap) { cbase = cap.base; cpath = cap.path; }
+        }
+        if (!cbase) throw new Error(cfg.label + ' (' + cfg.id + ') has no gateway route in the live catalog - refresh the catalog in Engine.');
+        setStatus('Asking ' + cfg.label + ' via OpenCode Zen (' + csurf + ').');
         try {
-          var zp = await callZen({ model: cfg.id, free: false, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-          route('OpenCode Zen', zp.model);
+          var cg = await callZenGateway({ api: csurf, base: cbase, path: cpath, model: cfg.id, free: !!cfg.free, altGenerateContent: !!cmeta.hasGenerateContent, system: sys, messages: history, onDelta: onDelta, signal: signal });
+          route('OpenCode Zen', cg.model + ' \u00b7 ' + (cg.route || csurf), cfg.free ? 'free' : '');
           return;
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
           await resetPartial();
           throw new Error(cfg.label + ' (' + cfg.id + ') via OpenCode Zen: ' + shortErr(e));
+        }
+      }
+      if (k === 'ollama') {
+        setStatus('Asking local Ollama \u00b7 ' + cfg.id + '.');
+        try {
+          await callOllama({ base: cfg.ollamaBase || String(s.ollamaBase || ''), model: cfg.id, system: sys, messages: history, onDelta: onDelta, signal: signal });
+          route('Ollama local', cfg.id, 'unlimited \u00b7 on your network');
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') on Ollama: ' + shortErr(e));
+        }
+      }
+      if (k === 'zen') {
+        if (!zenKey) throw new Error(cfg.label + ' (' + cfg.id + ') needs an OpenCode Zen API key - add it in Engine.');
+        setStatus('Asking OpenCode Zen \u00b7 ' + cfg.id + '.');
+        var zmeta = CATALOG_META[cfg.id] || {};
+        var zerr1 = null;
+        if (zmeta.base && zmeta.surface && zmeta.surface !== 'chat-completions') {
+          try {
+            var zg = await callZenGateway({ api: zmeta.surface, base: zmeta.base, path: zmeta.path || '', model: cfg.id, free: false, altGenerateContent: !!zmeta.hasGenerateContent, system: sys, messages: history, onDelta: onDelta, signal: signal });
+            route('OpenCode Zen', zg.model + ' \u00b7 ' + (zg.route || zmeta.surface));
+            return;
+          } catch (e) {
+            if (e && e.name === 'AbortError') throw e;
+            await resetPartial();
+            zerr1 = e;
+          }
+        }
+        try {
+          var zp = await callZen({ model: cfg.id, free: false, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
+          route('OpenCode Zen', zp.model, zerr1 ? 'catalog surface ' + zmeta.surface + ' failed: ' + shortErr(zerr1) : '');
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          await resetPartial();
+          throw new Error(cfg.label + ' (' + cfg.id + ') via OpenCode Zen: ' + shortErr(e) + (zerr1 ? ' | gateway ' + zmeta.surface + ': ' + shortErr(zerr1) : ''));
         }
       }
       // Direct-first brands: vendor API with the Engine key, then the same id via OpenCode Zen
@@ -1873,15 +1998,29 @@
       }
       if (zenKey) {
         setStatus('Trying ' + cfg.label + ' via OpenCode Zen.');
+        var bmeta = CATALOG_META[cfg.id] || {};
+        var bzerr = null;
+        if (bmeta.base && bmeta.surface && bmeta.surface !== 'chat-completions') {
+          try {
+            var bg = await callZenGateway({ api: bmeta.surface, base: bmeta.base, path: bmeta.path || '', model: cfg.id, free: false, altGenerateContent: !!bmeta.hasGenerateContent, system: sys, messages: history, onDelta: onDelta, signal: signal });
+            route('OpenCode Zen ' + (bg.route || bmeta.surface), bg.model, directErr ? d.brand + ' direct failed: ' + shortErr(directErr) : '');
+            return;
+          } catch (e3) {
+            if (e3 && e3.name === 'AbortError') throw e3;
+            await resetPartial();
+            bzerr = e3;
+          }
+        }
         try {
           var zr = await callZen({ model: cfg.id, free: false, system: sys, messages: history, onDelta: onDelta, setStatus: setStatus, signal: signal });
-          route('OpenCode Zen', zr.model, directErr ? d.brand + ' direct failed: ' + shortErr(directErr) : '');
+          route('OpenCode Zen', zr.model, directErr ? d.brand + ' direct failed: ' + shortErr(directErr) : (bzerr ? 'gateway failed: ' + shortErr(bzerr) : ''));
           return;
         } catch (e2) {
           if (e2 && e2.name === 'AbortError') throw e2;
           await resetPartial();
-          if (directErr) throw new Error('Check keys in Engine - ' + cfg.id + ': ' + shortErr(directErr) + ' | Zen: ' + shortErr(e2));
-          throw new Error('Check your ' + d.brand + ' or Zen key in Engine - ' + cfg.id + ': ' + shortErr(e2));
+          var zmsg = shortErr(e2) + (bzerr ? ' | ' + bmeta.surface + ': ' + shortErr(bzerr) : '');
+          if (directErr) throw new Error('Check keys in Engine - ' + cfg.id + ': ' + shortErr(directErr) + ' | Zen: ' + zmsg);
+          throw new Error('Check your ' + d.brand + ' or Zen key in Engine - ' + cfg.id + ': ' + zmsg);
         }
       }
       if (directErr) throw new Error('Check your ' + d.brand + ' key in Engine - ' + directModel + ': ' + shortErr(directErr));
@@ -2084,6 +2223,1511 @@
     } catch (e) { toast('Copy failed'); }
   }
 
+  // ------------------------------------------------------------------ v2.9 live catalog (GET /zen/v1/models)
+  // The catalog is the authority for model ids, surfaces (chat-completions / messages / responses /
+  // generate-content / images / videos / speech / transcriptions / embeddings / systemone), base URLs,
+  // context, price and input/output modalities. Bundled chat entries keep their v2.8 routing; entries
+  // that only exist in the live catalog are added as kind 'catalog' and called through the Zen gateway
+  // with the exact id on the surface the catalog names. Media models populate the Media screen.
+  var ZEN_CATALOG = {};          // id -> raw catalog entry (last fetched)
+  var CATALOG_META = {};         // id -> { kind, surface, base, path, canon, ctx, free, price, inputs, outputs }
+  var CATALOG_MEDIA = { image: [], video: [], speech: [], transcription: [], embedding: [], decision: [], realtime: [] };
+  var CATALOG_CHAT_ADDED = [];   // ids added to MODELS from the live catalog
+  var ZEN_GATEWAY_ORIGIN = 'https://opencode.ai/inference/';
+  var POLLINATIONS_IMAGE = { id: '__pollinations_flux__', label: 'Pollinations Flux (free, no key)', kind: 'image', api: 'pollinations', base: 'https://image.pollinations.ai', free: true, outputs: ['image/jpeg'], provider: 'pollinations' };
+
+  function lower(v) { return String(v == null ? '' : v).toLowerCase(); }
+
+  function catalogKindOf(m) {
+    var t = lower(m && m.type);
+    if (t === 'chat' || t === 'image' || t === 'video' || t === 'speech' || t === 'transcription' ||
+        t === 'embedding' || t === 'decision' || t === 'realtime') return t;
+    var outs = (m && m.modalities && m.modalities.output) || [];
+    for (var i = 0; i < outs.length; i++) {
+      var o = lower(outs[i]);
+      if (o.indexOf('video/') === 0) return 'video';
+      if (o.indexOf('image/') === 0) return 'image';
+      if (o.indexOf('audio/') === 0) return 'speech';
+      if (o === 'embedding') return 'embedding';
+      if (o === 'decision') return 'decision';
+    }
+    return 'other';
+  }
+
+  function catalogApiOf(m, preferred) {
+    var api = (m && m.api) || {};
+    var order = [preferred || (m && m.recommended_api)].concat(Object.keys(api));
+    for (var i = 0; i < order.length; i++) {
+      var k = order[i];
+      if (k && api[k] && api[k].base_url) {
+        return { api: String(k), base: String(api[k].base_url).replace(/\/+$/, ''), path: String(api[k].path || '') };
+      }
+    }
+    if (m && m.recommended_api) {
+      // Last resort: rebuild the gateway base from the surface name (same origin the catalog uses).
+      return { api: String(m.recommended_api), base: '', path: '' };
+    }
+    return null;
+  }
+
+  var CANON_PROVIDER = [
+    ['anthropic/', 'anthropic'], ['openai/', 'openai'], ['google/', 'google'], ['xai/', 'xai'], ['deepseek/', 'deepseek'],
+    ['qwen/', 'qwen'], ['alibaba/', 'qwen'], ['zhipu/', 'zai'], ['z-ai/', 'zai'], ['moonshot/', 'moonshot'], ['minimax/', 'minimax'],
+    ['mistral/', 'mistral'], ['meta/', 'meta'], ['nvidia/', 'nvidia'], ['tencent/', 'tencent'], ['xiaomi/', 'xiaomi'],
+    ['amazon/', 'amazon'], ['bytedance/', 'bytedance'], ['hexgrad/', 'hexgrad'], ['cartesia/', 'cartesia'], ['cohere/', 'cohere'],
+    ['voyage/', 'voyage'], ['baai/', 'baai'], ['typesafe/', 'typesafe'], ['recursive/', 'recursive']
+  ];
+  function catalogProvider(canon, ownedBy) {
+    var c = lower(canon);
+    for (var i = 0; i < CANON_PROVIDER.length; i++) if (c.indexOf(CANON_PROVIDER[i][0]) === 0) return CANON_PROVIDER[i][1];
+    var o = lower(ownedBy);
+    if (o === 'opencode') return 'opencode';
+    return PROVIDER_LABELS[o] ? o : 'other';
+  }
+
+  function catalogIsFree(m) {
+    var c = m && m.cost;
+    if (!c || typeof c !== 'object') return false;
+    var saw = false;
+    for (var k in c) {
+      if (!Object.prototype.hasOwnProperty.call(c, k) || k === 'multipliers') continue;
+      var v = c[k];
+      if (!v || typeof v !== 'object') continue;
+      var ip = v.input && v.input.price != null ? Number(v.input.price) : null;
+      var op = v.output && v.output.price != null ? Number(v.output.price) : null;
+      if (ip != null || op != null) {
+        saw = true;
+        if ((Number(ip) || 0) > 0 || (Number(op) || 0) > 0) return false;
+      }
+    }
+    return saw;
+  }
+
+  function catalogPriceText(m) {
+    var c = m && m.cost;
+    if (!c || typeof c !== 'object') return '';
+    var bits = [];
+    ['text', 'image', 'video', 'audio'].forEach(function (k) {
+      var v = c[k];
+      if (!v || typeof v !== 'object') return;
+      var ip = v.input && v.input.price != null ? Number(v.input.price) : 0;
+      var op = v.output && v.output.price != null ? Number(v.output.price) : 0;
+      if (ip || op) bits.push('$' + ip + ' in / $' + op + ' out per M ' + k);
+    });
+    return bits.slice(0, 2).join(' \u00b7 ');
+  }
+
+  function catalogMediaEntry(m, kind) {
+    var ap = catalogApiOf(m, m.recommended_api);
+    var outs = (m.modalities && m.modalities.output) || [];
+    var ins = (m.modalities && m.modalities.input) || [];
+    return {
+      id: String(m.id), label: String(m.name || m.id), kind: kind, api: ap ? ap.api : String(m.recommended_api || ''),
+      base: ap ? ap.base : '', path: ap ? ap.path : '', canon: String(m.canonical_id || ''),
+      provider: catalogProvider(m.canonical_id, m.owned_by), free: catalogIsFree(m),
+      price: catalogPriceText(m), ctx: (m.limit && m.limit.context) || 0, inputs: ins, outputs: outs
+    };
+  }
+
+  function mediaRank(e) {
+    var f = e.free ? 0 : 1;
+    return f + ':' + lower(e.label);
+  }
+
+  // Merge the live catalog over the bundled catalog. Returns how many new chat ids were added.
+  function applyCatalog(list) {
+    if (list && !Array.isArray(list) && Array.isArray(list.data)) list = list.data;
+    if (!Array.isArray(list)) return 0;
+    // Drop ids added by the previous catalog pass so a refreshed catalog (or a test reset) never
+    // leaves stale catalog-only models in MODELS.
+    for (var pi = 0; pi < CATALOG_CHAT_ADDED.length; pi++) {
+      var oldId = CATALOG_CHAT_ADDED[pi];
+      if (MODELS[oldId] && MODELS[oldId].kind === 'catalog') delete MODELS[oldId];
+    }
+    ZEN_CATALOG = {};
+    CATALOG_META = {};
+    CATALOG_CHAT_ADDED = [];
+    CATALOG_MEDIA = { image: [], video: [], speech: [], transcription: [], embedding: [], decision: [], realtime: [] };
+    var added = 0;
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m || typeof m !== 'object' || !m.id) continue;
+      var id = String(m.id);
+      var kind = catalogKindOf(m);
+      if (kind === 'other') continue;
+      var ap = catalogApiOf(m, m.recommended_api);
+      var isFree = catalogIsFree(m);
+      var price = catalogPriceText(m);
+      ZEN_CATALOG[id] = m;
+      CATALOG_META[id] = {
+        kind: kind, surface: String(m.recommended_api || (ap && ap.api) || ''), base: ap ? ap.base : '', path: ap ? ap.path : '',
+        canon: String(m.canonical_id || ''), ctx: (m.limit && m.limit.context) || 0, free: isFree, price: price,
+        inputs: (m.modalities && m.modalities.input) || [], outputs: (m.modalities && m.modalities.output) || [],
+        hasGenerateContent: !!(m.api && m.api['generate-content'])
+      };
+      if (kind === 'chat') {
+        var existing = MODELS[id];
+        if (existing) {
+          existing.live = true;
+          if (!existing.ctx && m.limit && m.limit.context) existing.ctx = m.limit.context;
+          if (!existing.cost && price) existing.cost = price;
+        } else {
+          var provider = catalogProvider(m.canonical_id, m.owned_by);
+          var bits = ['Zen gateway', CATALOG_META[id].surface || 'chat-completions'];
+          if (isFree) bits.push('free'); else if (price) bits.push(price);
+          if (m.limit && m.limit.context) bits.push(fmtTokens(m.limit.context) + ' ctx');
+          MODELS[id] = {
+            id: id, label: String(m.name || id), provider: provider, kind: 'catalog', free: isFree,
+            ctx: (m.limit && m.limit.context) || 0, cost: price, api: CATALOG_META[id].surface,
+            sub: bits.join(' \u00b7 '), live: true, canon: String(m.canonical_id || '')
+          };
+          CATALOG_CHAT_ADDED.push(id);
+          added++;
+        }
+      } else if (CATALOG_MEDIA[kind]) {
+        CATALOG_MEDIA[kind].push(catalogMediaEntry(m, kind));
+      }
+    }
+    Object.keys(CATALOG_MEDIA).forEach(function (k) { CATALOG_MEDIA[k].sort(function (a, b) { return mediaRank(a) < mediaRank(b) ? -1 : mediaRank(a) > mediaRank(b) ? 1 : 0; }); });
+    if (typeof state !== 'undefined' && state && state.settings) state.settings.catalogAt = Date.now();
+    return added;
+  }
+
+  function loadCatalogCache() {
+    try {
+      var raw = localStorage.getItem(CATALOG_KEY);
+      if (!raw) return 0;
+      return applyCatalog(JSON.parse(raw));
+    } catch (e) { return 0; }
+  }
+  function saveCatalogCache(list) {
+    try { localStorage.setItem(CATALOG_KEY, JSON.stringify(list)); return true; } catch (e) { return false; }
+  }
+  var catalogInflight = null;
+  async function refreshCatalog(opts) {
+    opts = opts || {};
+    if (catalogInflight) return await catalogInflight;
+    catalogInflight = (async function () {
+      var res = await apiFetch(ZEN_MODELS_ENDPOINT, { method: 'GET', headers: { 'accept': 'application/json' }, cache: 'no-store' }, opts.signal, 30000);
+      if (!res.ok) {
+        var info = await readErrorBody(res);
+        throw new Error('catalog HTTP ' + res.status + ': ' + info.message);
+      }
+      var data = await res.json();
+      var list = data && Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : []);
+      if (!list.length) throw new Error('catalog returned no models');
+      var added = applyCatalog(list);
+      saveCatalogCache(list);
+      return { count: list.length, added: added };
+    })();
+    try { return await catalogInflight; } finally { catalogInflight = null; }
+  }
+
+  function catalogSummary() {
+    var ids = Object.keys(ZEN_CATALOG);
+    if (!ids.length) return 'bundled only (' + Object.keys(MODELS).length + ' chat) - refresh in Engine';
+    var media = CATALOG_MEDIA.image.length + CATALOG_MEDIA.video.length + CATALOG_MEDIA.speech.length + CATALOG_MEDIA.transcription.length;
+    return ids.length + ' live models (' + Object.keys(MODELS).length + ' chat, ' + media + ' media)';
+  }
+
+  function mediaModels(kind) {
+    var out = (CATALOG_MEDIA[kind] || []).slice();
+    if (kind === 'image') out.unshift(POLLINATIONS_IMAGE);
+    return out;
+  }
+  function mediaEntry(kind, id) {
+    var list = mediaModels(kind);
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+
+  // ------------------------------------------------------------------ v2.9 Zen gateway adapter
+  // One router for the surfaces the catalog names: chat-completions, messages (Anthropic shape),
+  // responses (OpenAI Responses), generate-content / interactions (Google v1beta). Base URL and path
+  // come from the catalog entry's `api` block, never from a hardcoded guess per model.
+  function toResponsesInput(history) {
+    var input = [];
+    for (var i = 0; i < history.length; i++) {
+      var h = history[i] || {};
+      if (h.role === 'assistant') {
+        var at = String(h.text || '');
+        if (!at.trim()) continue;
+        input.push({ role: 'assistant', content: [{ type: 'output_text', text: at }] });
+        continue;
+      }
+      var parts = [];
+      var text = String(h.text || '');
+      if (text.trim()) parts.push({ type: 'input_text', text: text });
+      var imgs = Array.isArray(h.images) ? h.images : [];
+      for (var k = 0; k < imgs.length; k++) {
+        var u = String((imgs[k] && imgs[k].url) || '');
+        if (u) parts.push({ type: 'input_image', image_url: u });
+      }
+      if (!parts.length) continue;
+      input.push({ role: 'user', content: parts });
+    }
+    if (!input.length) input.push({ role: 'user', content: [{ type: 'input_text', text: '(continue)' }] });
+    return input;
+  }
+  function responsesTextOf(j) {
+    if (!j || typeof j !== 'object') return '';
+    if (typeof j.output_text === 'string' && j.output_text) return j.output_text;
+    var out = '';
+    var arr = Array.isArray(j.output) ? j.output : [];
+    for (var i = 0; i < arr.length; i++) {
+      var item = arr[i] || {};
+      if (Array.isArray(item.content)) {
+        for (var k = 0; k < item.content.length; k++) {
+          var c = item.content[k] || {};
+          if (typeof c.text === 'string') out += c.text;
+          else if (typeof c.refusal === 'string') out += c.refusal;
+        }
+      }
+    }
+    if (!out && j.response && typeof j.response === 'object') return responsesTextOf(j.response);
+    return out;
+  }
+  function responsesDeltaOf(j) {
+    if (!j || typeof j !== 'object') return '';
+    var t = String(j.type || '');
+    if ((t === 'response.output_text.delta' || t === 'response.refusal.delta') && typeof j.delta === 'string') return j.delta;
+    if (j.error) throw new Error(String((j.error && j.error.message) || j.error));
+    if (t === 'response.failed' || t === 'error') {
+      var e = j.error || (j.response && j.response.error) || {};
+      throw new Error(String(e.message || 'response failed'));
+    }
+    return '';
+  }
+  async function consumeResponsesStream(res, onDelta, signal) {
+    var filt = createThinkFilter(onDelta);
+    var got = false;
+    var emit = function (t) { if (t) { got = true; filt.push(t); } };
+    var ctype = lower(res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '');
+    if (ctype.indexOf('application/json') >= 0 && ctype.indexOf('event-stream') < 0) {
+      var j = await res.json();
+      if (j && j.error) throw new Error(String(j.error.message || JSON.stringify(j.error)));
+      var t = responsesTextOf(j);
+      if (t) emit(t);
+      filt.flush();
+      return;
+    }
+    var handle = function (obj) {
+      if (!obj || typeof obj !== 'object') return;
+      var d = responsesDeltaOf(obj);
+      if (d) { emit(d); return; }
+      if (!got) {
+        var full = (obj.type === 'response.completed' || obj.type === 'response.incomplete' || obj.response) ? responsesTextOf(obj.response || obj) : '';
+        if (full) emit(full);
+      }
+    };
+    var text = '';
+    if (!res.body || !res.body.getReader) {
+      text = await res.text();
+      var lines0 = text.split('\n');
+      for (var a = 0; a < lines0.length; a++) {
+        var l0 = lines0[a].trim();
+        if (l0.indexOf('data:') !== 0) continue;
+        var pl = l0.slice(5).trim();
+        if (!pl || pl === '[DONE]') continue;
+        try { handle(JSON.parse(pl)); } catch (e) { if (!/Unexpected|JSON/i.test(String(e && e.message))) throw e; }
+      }
+      filt.flush();
+      return;
+    }
+    var reader = res.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    var handleLine = function (line) {
+      var t2 = line.trim();
+      if (t2.indexOf('data:') !== 0) return;
+      var payload = t2.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      var obj;
+      try { obj = JSON.parse(payload); } catch (e) { return; }
+      handle(obj);
+    };
+    while (true) {
+      throwIfAborted(signal);
+      var step = await reader.read();
+      if (step.done) break;
+      buf += dec.decode(step.value, { stream: true });
+      var idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        var ln = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        handleLine(ln);
+      }
+    }
+    if (buf.trim()) handleLine(buf);
+    filt.flush();
+  }
+
+  async function callZenGateway(opts) {
+    var api = lower(opts.api || 'chat-completions');
+    var base = String(opts.base || '').replace(/\/+$/, '');
+    var path = String(opts.path || '');
+    var model = String(opts.model || '').trim();
+    if (!model) throw new Error('no model selected');
+    if (!base) throw new Error('no gateway base for ' + model);
+    var s = (state && state.settings) || {};
+    var zenKey = String(s.zenKey || '').trim();
+    var auths = opts.free ? (zenKey ? [zenKey, 'public'] : ['public']) : (zenKey ? [zenKey] : []);
+    if (!auths.length) throw new Error('needs an OpenCode Zen API key - add it in Engine');
+    // generate-content is the stable Google v1beta streaming shape; interactions is the catalog's
+    // other Google surface, but the same gateway base serves both - stream on generate-content.
+    var useApi = api;
+    if (api === 'interactions' && opts.altGenerateContent) useApi = 'generate-content';
+    var lastErr = null;
+    for (var a = 0; a < auths.length; a++) {
+      throwIfAborted(opts.signal);
+      var got = false;
+      var emit = function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } };
+      var url = '';
+      var headers = { 'content-type': 'application/json', 'authorization': 'Bearer ' + auths[a] };
+      var body = null;
+      var consume = null;
+      if (useApi === 'messages') {
+        url = base + (path || '/messages');
+        headers['x-api-key'] = auths[a];
+        headers['anthropic-version'] = '2023-06-01';
+        body = { model: model, max_tokens: 8192, stream: true, messages: toAnthropicMessages(opts.messages) };
+        if (opts.system) body.system = String(opts.system);
+        consume = consumeAnthropicStream;
+      } else if (useApi === 'responses') {
+        url = base + (path || '/responses');
+        body = { model: model, stream: true, input: toResponsesInput(opts.messages) };
+        if (opts.system) body.instructions = String(opts.system);
+        consume = consumeResponsesStream;
+      } else if (useApi === 'generate-content') {
+        url = base + '/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse';
+        body = toGeminiRequest(opts.messages, opts.system);
+        consume = consumeGeminiStream;
+      } else if (useApi === 'chat-completions' || useApi === 'chat') {
+        url = base + (path || '/chat/completions');
+        var msgs = fitMessagesForFree(buildOpenAiMessages(opts.messages, opts.system), ZEN_CHAR_LIMIT);
+        body = { model: model, messages: msgs, stream: true };
+        consume = consumeOpenAiStream;
+      } else {
+        throw new Error('unsupported surface "' + api + '"');
+      }
+      var res;
+      try {
+        res = await apiFetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body), cache: 'no-store' }, opts.signal, opts.timeoutMs || 120000);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        throw new Error('Zen gateway unreachable: ' + shortErr(e));
+      }
+      if (res.ok) {
+        try {
+          await consume(res, emit, opts.signal);
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          if (got) throw e;
+          throw new Error('Zen gateway stream: ' + shortErr(e));
+        }
+        if (!got) throw new Error('Zen ' + model + ': empty reply');
+        return { model: model, provider: 'zen-gateway', route: useApi };
+      }
+      var info = await readErrorBody(res);
+      lastErr = new Error('Zen ' + res.status + ': ' + info.message);
+      lastErr.status = res.status;
+      lastErr.code = info.code || '';
+      if (opts.free && a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
+      throw lastErr;
+    }
+    throw lastErr;
+  }
+
+  // ------------------------------------------------------------------ v2.9 local Ollama (unlimited)
+  function ollamaBaseFrom(cfg) {
+    var b = String((cfg && cfg.ollamaBase) || (state && state.settings && state.settings.ollamaBase) || '').trim();
+    if (b && !/^https?:\/\//i.test(b)) b = 'http://' + b;
+    return b.replace(/\/+$/, '');
+  }
+  async function refreshOllama() {
+    var base = ollamaBaseFrom();
+    if (!base) throw new Error('Add your Ollama URL first (e.g. http://192.168.1.20:11434)');
+    var res = await apiFetch(base + '/api/tags', { method: 'GET', headers: { 'accept': 'application/json' } }, null, 15000);
+    if (!res.ok) { var info = await readErrorBody(res); throw new Error('Ollama HTTP ' + res.status + ': ' + info.message); }
+    var j = await res.json();
+    var arr = (j && Array.isArray(j.models)) ? j.models : [];
+    var names = arr.map(function (x) { return String((x && (x.name || x.model)) || '').trim(); }).filter(Boolean).slice(0, 60);
+    Object.keys(MODELS).forEach(function (id) { if (MODELS[id] && MODELS[id].kind === 'ollama') delete MODELS[id]; });
+    names.forEach(function (name) {
+      MODELS[name] = { id: name, label: name, provider: 'ollama', kind: 'ollama', free: true, ollamaBase: base, sub: 'local Ollama \u00b7 unlimited \u00b7 ' + base };
+    });
+    if (state && state.settings) {
+      state.settings.ollamaModels = names;
+      state.settings.ollamaBase = base;
+      saveStateQuiet();
+    }
+    return names;
+  }
+  async function consumeOllamaStream(res, onDelta, signal) {
+    var filt = createThinkFilter(onDelta);
+    var emit = function (t) { if (t) filt.push(t); };
+    var ctype = lower(res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '');
+    var takeLine = function (line) {
+      var t = line.trim();
+      if (!t) return;
+      var j;
+      try { j = JSON.parse(t); } catch (e) { return; }
+      if (j && j.error) throw new Error(String(j.error));
+      var d = j && j.message && typeof j.message.content === 'string' ? j.message.content : '';
+      if (d) emit(d);
+    };
+    if (ctype.indexOf('application/json') >= 0) {
+      var one = await res.json();
+      takeLine(JSON.stringify(one));
+      filt.flush();
+      return;
+    }
+    if (!res.body || !res.body.getReader) {
+      var text = await res.text();
+      var ls = text.split('\n');
+      for (var i = 0; i < ls.length; i++) takeLine(ls[i]);
+      filt.flush();
+      return;
+    }
+    var reader = res.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    while (true) {
+      throwIfAborted(signal);
+      var step = await reader.read();
+      if (step.done) break;
+      buf += dec.decode(step.value, { stream: true });
+      var idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        var ln = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        takeLine(ln);
+      }
+    }
+    if (buf.trim()) takeLine(buf);
+    filt.flush();
+  }
+  async function callOllama(opts) {
+    var base = ollamaBaseFrom(opts);
+    if (!base) throw new Error('Ollama is not configured - add the URL in Engine');
+    var msgs = [];
+    if (opts.system) msgs.push({ role: 'system', content: String(opts.system) });
+    var hist = opts.messages || [];
+    for (var i = 0; i < hist.length; i++) {
+      var h = hist[i] || {};
+      var m = { role: h.role === 'assistant' ? 'assistant' : 'user', content: String(h.text || '') };
+      var imgs = Array.isArray(h.images) ? h.images : [];
+      if (h.role !== 'assistant' && imgs.length) {
+        m.images = imgs.map(function (im) { return String((im && im.url) || '').replace(/^data:[^,]+,/, ''); }).filter(Boolean);
+      }
+      if (m.role === 'assistant' && !m.content.trim()) continue;
+      msgs.push(m);
+    }
+    if (msgs.length === 0) msgs.push({ role: 'user', content: '(continue)' });
+    var res = await apiFetch(base + '/api/chat', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: opts.model, messages: msgs, stream: true }), cache: 'no-store'
+    }, opts.signal, opts.timeoutMs || 180000);
+    if (!res.ok) { var info = await readErrorBody(res); throw new Error('Ollama ' + res.status + ': ' + info.message); }
+    var got = false;
+    await consumeOllamaStream(res, function (t) { if (t) { got = true; if (opts.onDelta) opts.onDelta(t); } }, opts.signal);
+    if (!got) throw new Error('Ollama ' + opts.model + ': empty reply');
+    return { model: opts.model, provider: 'ollama' };
+  }
+
+  // ------------------------------------------------------------------ v2.9 usage ledger + visible fallback
+  function logUsage(entry) {
+    if (!state || !Array.isArray(state.usage)) return;
+    state.usage.push({
+      t: Date.now(), model: String((entry && entry.model) || ''), provider: String((entry && entry.provider) || ''),
+      ok: !entry || entry.ok !== false, ms: Math.max(0, Math.round(Number(entry && entry.ms) || 0)),
+      chars: Math.max(0, Math.round(Number(entry && entry.chars) || 0)), via: String((entry && entry.via) || '').slice(0, 80),
+      err: String((entry && entry.err) || '').slice(0, 160), fallback: !!(entry && entry.fallback)
+    });
+    while (state.usage.length > USAGE_MAX) state.usage.shift();
+  }
+  function usageStats() {
+    var list = (state && Array.isArray(state.usage)) ? state.usage : [];
+    var st = { total: list.length, ok: 0, fail: 0, fallback: 0, ms: 0, chars: 0, models: {}, recent: list.slice(-12).reverse() };
+    for (var i = 0; i < list.length; i++) {
+      var u = list[i] || {};
+      if (u.ok) st.ok++; else st.fail++;
+      if (u.fallback) st.fallback++;
+      st.ms += Number(u.ms) || 0;
+      st.chars += Number(u.chars) || 0;
+      var key = String(u.model || '?');
+      if (!st.models[key]) st.models[key] = { ok: 0, fail: 0, ms: 0, chars: 0 };
+      if (u.ok) st.models[key].ok++; else st.models[key].fail++;
+      st.models[key].ms += Number(u.ms) || 0;
+      st.models[key].chars += Number(u.chars) || 0;
+    }
+    st.avgMs = st.total ? Math.round(st.ms / st.total) : 0;
+    return st;
+  }
+  function isFallbackEligible(e) {
+    if (!e) return false;
+    var m = String((e && e.message) || e);
+    if (/Aborted|abort/i.test(m)) return false;
+    return /quota|rate.?limit|429|402|401|403|500|502|503|504|5\d\d|overloaded|unavailable|capacity|exhaust|needs .*key|needs an|needs your|API key|in Engine|not configured|unreachable|failed to fetch|timed? ?out|no internet|offline|network|empty reply|load failed|socket|connection|empty/i.test(m);
+  }
+  function fallbackCandidates(picked) {
+    var s = (state && state.settings) || {};
+    var chain = (Array.isArray(s.fallbackChain) && s.fallbackChain.length) ? s.fallbackChain : DEFAULT_FALLBACK_CHAIN;
+    var tried = {};
+    tried[picked] = true;
+    var out = [];
+    for (var i = 0; i < chain.length; i++) {
+      var c = String(chain[i] || '').trim();
+      if (!c || tried[c]) continue;
+      if (c === 'local') {
+        var locals = Object.keys(MODELS).filter(function (id) { return MODELS[id] && MODELS[id].kind === 'ollama' && !tried[id]; });
+        for (var li = 0; li < locals.length; li++) { tried[locals[li]] = true; out.push(locals[li]); }
+        continue;
+      }
+      if (!MODELS[c]) continue;
+      tried[c] = true;
+      out.push(c);
+    }
+    return out;
+  }
+  // Runs the picked model first. Only when it fails on a key/quota/transport/5xx error and fallback
+  // is enabled does the ordered chain get tried. The bubble then names the real model that answered
+  // and why the picked one failed - the picker itself never changes and nothing is silent.
+  async function runWithFallback(chat, assistant, opts) {
+    var picked = state.model;
+    var pickedCfg = MODELS[picked] || {};
+    var pickedLabel = pickedCfg.label || picked;
+    var s = (state && state.settings) || {};
+    var t0 = Date.now();
+    try {
+      await streamReply(chat, assistant, opts);
+      logUsage({ model: picked, provider: pickedCfg.kind || '', ok: true, ms: Date.now() - t0, chars: String(assistant.text || '').length, via: assistant.routeNote || '' });
+      return { model: picked, fallback: false };
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      var firstMsg = shortErr(e);
+      logUsage({ model: picked, provider: pickedCfg.kind || '', ok: false, ms: Date.now() - t0, chars: 0, via: assistant.routeNote || '', err: firstMsg });
+      if (s.fallbackEnabled === false) throw e;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) throw e;
+      if (!isFallbackEligible(e)) throw e;
+      if (opts && opts.noFallback) throw e;
+      var cands = fallbackCandidates(picked);
+      for (var ci = 0; ci < cands.length; ci++) {
+        var cid = cands[ci];
+        var ccfg = MODELS[cid] || {};
+        var t1 = Date.now();
+        assistant.text = '';
+        assistant.error = '';
+        assistant.routeNote = '';
+        assistant.status = 'Fallback: trying ' + (ccfg.label || cid) + '\u2026';
+        schedulePendingRender(assistant);
+        state.model = cid;
+        try {
+          await streamReply(chat, assistant, opts || {});
+        } catch (e2) {
+          state.model = picked;
+          if (e2 && e2.name === 'AbortError') throw e2;
+          logUsage({ model: cid, provider: ccfg.kind || '', ok: false, ms: Date.now() - t1, chars: 0, via: 'fallback', err: shortErr(e2), fallback: true });
+          continue;
+        }
+        state.model = picked;
+        if (!String(assistant.text || '').trim()) {
+          logUsage({ model: cid, provider: ccfg.kind || '', ok: false, ms: Date.now() - t1, chars: 0, via: 'fallback', err: 'empty reply', fallback: true });
+          continue;
+        }
+        assistant.meta = assistant.meta || {};
+        assistant.meta.model = cid;
+        assistant.meta.fallbackFrom = picked;
+        var innerNote = String(assistant.routeNote || '');
+        assistant.routeNote = 'Fallback: ' + (ccfg.label || cid) + ' (' + cid + ') answered because ' +
+          pickedLabel + ' failed: ' + firstMsg + (innerNote ? ' \u00b7 ' + innerNote : '');
+        logUsage({ model: cid, provider: ccfg.kind || '', ok: true, ms: Date.now() - t1, chars: String(assistant.text || '').length, via: assistant.routeNote, fallback: true });
+        schedulePendingRender(assistant);
+        return { model: cid, fallback: true, from: picked };
+      }
+      state.model = picked;
+      assistant.text = '';
+      assistant.routeNote = '';
+      throw e;
+    }
+  }
+
+  // ------------------------------------------------------------------ v2.9 encrypted credential vault
+  function nativeVault() {
+    var n = native();
+    try { return (n && typeof n.vaultPut === 'function' && typeof n.vaultGet === 'function') ? n : null; }
+    catch (e) { return null; }
+  }
+  function vaultAvailable() { return !!nativeVault(); }
+  function vaultLabel() { return vaultAvailable() ? 'Android Keystore AES-GCM (OciNative.vault)' : 'localStorage (browser build - no Keystore)'; }
+  function httpPathLabel() {
+    if (nativeBinAvailable()) return 'native bridge + binary bridge (no CORS)';
+    if (nativeHttpAvailable()) return 'native bridge (OciNative.httpStart)';
+    return 'browser fetch (CORS applies - install the APK)';
+  }
+  function vaultLoadSecrets() {
+    var n = nativeVault();
+    if (!n || !state || !state.settings) return 0;
+    var loaded = 0;
+    for (var i = 0; i < SECRET_KEYS.length; i++) {
+      var k = SECRET_KEYS[i];
+      try {
+        var v = n.vaultGet(k);
+        if (v) { state.settings[k] = String(v); loaded++; }
+      } catch (e) {}
+    }
+    return loaded;
+  }
+  function vaultSealState() {
+    // Returns a copy of state safe for localStorage: on the APK the secrets live in the Keystore
+    // vault only; the JSON written to localStorage carries empty strings for every secret.
+    var n = nativeVault();
+    if (!n) return state;
+    var copy = JSON.parse(JSON.stringify(state));
+    for (var i = 0; i < SECRET_KEYS.length; i++) {
+      var k = SECRET_KEYS[i];
+      var val = String((state.settings && state.settings[k]) || '');
+      try { n.vaultPut(k, val); } catch (e) {}
+      if (copy.settings) copy.settings[k] = '';
+    }
+    return copy;
+  }
+
+  // ------------------------------------------------------------------ v2.9 binary HTTP (native bridge)
+  // OciNative.httpStart decodes responses as UTF-8 text - fine for JSON/SSE, corrupts image/audio/
+  // video bytes. OciNative.httpBinStart streams the raw body back base64-encoded through
+  // window.__ociNativeBin(id, status, headersJson, chunkB64, done, err) for media generation.
+  var nativeBinSeq = 0;
+  var nativeBinPending = {};
+  function nativeBinAvailable() {
+    var n = native();
+    return !!(n && typeof n.httpBinStart === 'function');
+  }
+  function bytesToB64(bytes) {
+    var bin = '';
+    var CH = 0x8000;
+    for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + CH)));
+    return btoa(bin);
+  }
+  function b64ToBytes(b64) {
+    var s = String(b64 || '').replace(/^data:[^,]+,/, '').replace(/\s+/g, '');
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToBlob(bytes, mime) { return new Blob([bytes], { type: mime || 'application/octet-stream' }); }
+  function nativeBinWire() {
+    if (typeof window === 'undefined' || window.__ociNativeBinWired) return;
+    window.__ociNativeBinWired = true;
+    window.__ociNativeBin = function (id, status, headersJson, b64, done, err) {
+      var e = nativeBinPending[id];
+      if (!e) return;
+      if (status) e.status = Number(status) || e.status || 0;
+      if (headersJson && headersJson !== 'null' && !e.headersParsed) {
+        try { e.headers = JSON.parse(headersJson) || {}; e.headersParsed = true; } catch (x) {}
+      }
+      if (b64) { try { e.chunks.push(b64ToBytes(b64)); } catch (x) {} }
+      if (!done) return;
+      delete nativeBinPending[id];
+      if (e.timer) { clearTimeout(e.timer); e.timer = 0; }
+      var msg = String(err || '');
+      if (msg) { e.reject(new Error(msg)); return; }
+      var total = 0;
+      for (var i = 0; i < e.chunks.length; i++) total += e.chunks[i].length;
+      var all = new Uint8Array(total);
+      var off = 0;
+      for (var k = 0; k < e.chunks.length; k++) { all.set(e.chunks[k], off); off += e.chunks[k].length; }
+      var headerGet = function (name) {
+        name = lower(name);
+        var keys = Object.keys(e.headers || {});
+        for (var h = 0; h < keys.length; h++) if (lower(keys[h]) === name) return String(e.headers[keys[h]]);
+        return '';
+      };
+      var ctype = headerGet('content-type') || 'application/octet-stream';
+      e.resolve({
+        ok: e.status >= 200 && e.status < 300, status: e.status,
+        headers: { get: headerGet },
+        blob: new Blob([all], { type: ctype }),
+        bytes: all,
+        text: function () { return Promise.resolve(new TextDecoder().decode(all)); },
+        json: function () { return Promise.resolve(JSON.parse(new TextDecoder().decode(all))); },
+        arrayBuffer: function () { return Promise.resolve(all.buffer.slice(all.byteOffset, all.byteOffset + all.byteLength)); }
+      });
+    };
+  }
+  function nativeBinFetch(url, init, signal, timeoutMs) {
+    nativeBinWire();
+    init = init || {};
+    return new Promise(function (resolve, reject) {
+      var n = native();
+      if (!n || typeof n.httpBinStart !== 'function') { reject(new Error('native binary HTTP unavailable')); return; }
+      var id = 'x' + (++nativeBinSeq).toString(36) + Date.now().toString(36).slice(-3);
+      var headers = {};
+      try { Object.keys(init.headers || {}).forEach(function (k) { if (init.headers[k] != null) headers[k] = String(init.headers[k]); }); } catch (e) {}
+      var bodyB64 = '';
+      if (init.bodyBase64) bodyB64 = String(init.bodyBase64);
+      else if (init.body != null && typeof init.body === 'string') bodyB64 = bytesToB64(new TextEncoder().encode(init.body));
+      var wait = Math.max(5000, Number(timeoutMs) || 180000);
+      var e = { status: 0, headers: {}, headersParsed: false, chunks: [], timer: 0, resolve: resolve, reject: reject };
+      if (signal && signal.aborted) { var ae0 = new Error('Aborted'); ae0.name = 'AbortError'; reject(ae0); return; }
+      e.timer = setTimeout(function () {
+        if (!nativeBinPending[id]) return;
+        delete nativeBinPending[id];
+        try { n.httpAbort(id); } catch (x) {}
+        reject(new Error('timed out after ' + Math.round(wait / 1000) + 's (no response on this network)'));
+      }, wait + 8000);
+      if (signal) {
+        try {
+          signal.addEventListener('abort', function () {
+            var pen = nativeBinPending[id];
+            if (!pen) return;
+            delete nativeBinPending[id];
+            if (pen.timer) clearTimeout(pen.timer);
+            try { n.httpAbort(id); } catch (x) {}
+            var ae = new Error('Aborted'); ae.name = 'AbortError'; pen.reject(ae);
+          });
+        } catch (x) {}
+      }
+      nativeBinPending[id] = e;
+      var started = '';
+      try { started = n.httpBinStart(id, String(init.method || 'GET'), String(url), JSON.stringify(headers), bodyB64, init.contentType || ''); }
+      catch (err) { delete nativeBinPending[id]; clearTimeout(e.timer); reject(err instanceof Error ? err : new Error(String(err))); return; }
+      if (started !== 'ok') { delete nativeBinPending[id]; clearTimeout(e.timer); reject(new Error('native HTTP: ' + (started || 'start failed'))); }
+    });
+  }
+  async function apiFetchBinary(url, init, signal, timeoutMs) {
+    init = init || {};
+    if (nativeBinAvailable()) {
+      try {
+        return await nativeBinFetch(url, init, signal, timeoutMs);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        var msg = String((e && e.message) || e);
+        if (!/^native HTTP:|^timed out/.test(msg)) throw e;
+      }
+    }
+    var fInit = { method: init.method || 'GET', headers: init.headers || {}, cache: 'no-store' };
+    if (init.bodyBase64) fInit.body = b64ToBytes(init.bodyBase64);
+    else if (init.body != null) fInit.body = init.body;
+    var res = await fetchTimed(url, fInit, signal, timeoutMs || 180000);
+    var blob = await res.blob();
+    var bytes = new Uint8Array(await blob.arrayBuffer());
+    var ct = '';
+    try { ct = String((res.headers && res.headers.get && res.headers.get('content-type')) || blob.type || 'application/octet-stream'); } catch (e) {}
+    var finalBlob = new Blob([bytes], { type: ct });
+    return {
+      ok: res.ok, status: res.status, headers: res.headers, blob: finalBlob, bytes: bytes,
+      text: function () { return Promise.resolve(new TextDecoder().decode(bytes)); },
+      json: function () { return Promise.resolve(JSON.parse(new TextDecoder().decode(bytes))); },
+      arrayBuffer: function () { return Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)); }
+    };
+  }
+  async function readBinError(r) {
+    var t = '';
+    try { t = await r.text(); } catch (e) {}
+    var j = null;
+    try { j = JSON.parse(t); } catch (e) {}
+    var m = (j && j.error && (j.error.message || j.error)) || (j && j.message) || t.slice(0, 240) || ('HTTP ' + r.status);
+    if (typeof m !== 'string') { try { m = JSON.stringify(m); } catch (e) { m = String(m); } }
+    return { message: String(m).slice(0, 300), code: String((j && j.error && j.error.code) || (j && j.code) || '') };
+  }
+  function describeJsonKeys(j) {
+    if (!j || typeof j !== 'object') return typeof j;
+    var k = Object.keys(j);
+    return k.length ? k.slice(0, 8).join(', ') : 'empty object';
+  }
+
+  // ------------------------------------------------------------------ v2.9 media generation (real gateway calls)
+  function imageExtForMedia(mime) {
+    var m = lower(mime);
+    if (m.indexOf('png') >= 0) return 'png';
+    if (m.indexOf('webp') >= 0) return 'webp';
+    if (m.indexOf('svg') >= 0) return 'svg';
+    if (m.indexOf('jpeg') >= 0 || m.indexOf('jpg') >= 0) return 'jpg';
+    return 'png';
+  }
+  function extractImageFromResponse(j) {
+    if (!j || typeof j !== 'object') return null;
+    var data = Array.isArray(j.data) ? j.data : [];
+    for (var i = 0; i < data.length; i++) {
+      var d = data[i] || {};
+      if (d.b64_json) return { b64: String(d.b64_json), mime: 'image/png' };
+      if (d.url) return { url: String(d.url) };
+    }
+    var cands = Array.isArray(j.candidates) ? j.candidates : [];
+    for (var c = 0; c < cands.length; c++) {
+      var parts = (cands[c] && cands[c].content && cands[c].content.parts) || [];
+      for (var p = 0; p < parts.length; p++) {
+        var part = parts[p] || {};
+        var inline = part.inlineData || part.inline_data || null;
+        if (inline && inline.data) return { b64: String(inline.data), mime: String(inline.mimeType || inline.mime_type || 'image/png') };
+      }
+    }
+    if (typeof j.image === 'string' && j.image) return { b64: j.image, mime: 'image/png' };
+    if (typeof j.b64_json === 'string' && j.b64_json) return { b64: j.b64_json, mime: 'image/png' };
+    if (j.output && Array.isArray(j.output)) {
+      for (var o = 0; o < j.output.length; o++) {
+        var got = extractImageFromResponse(j.output[o]);
+        if (got) return got;
+      }
+    }
+    return null;
+  }
+
+  async function generateImageMedia(opts) {
+    opts = opts || {};
+    var modelId = String(opts.modelId || '');
+    var prompt = String(opts.prompt || '').trim();
+    if (!prompt) throw new Error('Type a prompt first');
+    var w = clamp(Number(opts.width) || 1024, 256, 2048);
+    var h = clamp(Number(opts.height) || 1024, 256, 2048);
+    if (modelId === POLLINATIONS_IMAGE.id) {
+      var seed = opts.seed != null ? opts.seed : (Math.floor(Math.random() * 1e9) + 1);
+      var pres = await apiFetchBinary(buildImageUrl(prompt, w, h, seed), { method: 'GET' }, opts.signal, 180000);
+      if (!pres.ok) { var pe = await readBinError(pres); throw new Error('Pollinations image HTTP ' + pres.status + ': ' + pe.message); }
+      var pct = String(pres.headers.get('content-type') || 'image/jpeg');
+      if (!/^image\//i.test(pct)) { var je = await readBinError(pres); throw new Error('Pollinations returned ' + (pct || 'non-image') + ': ' + je.message); }
+      var pmime = pct.split(';')[0];
+      return { blob: new Blob([pres.bytes], { type: pmime }), mime: pmime, ext: imageExtForMedia(pmime), prompt: prompt, width: w, height: h, model: modelId, route: 'Pollinations Flux (keyless)' };
+    }
+    var entry = mediaEntry('image', modelId);
+    if (!entry) throw new Error('Unknown image model "' + modelId + '" - refresh the catalog in Engine');
+    var zenKey = String((state.settings && state.settings.zenKey) || '').trim();
+    if (!zenKey) throw new Error(entry.label + ' needs your OpenCode Zen API key - add it in Engine (or use Pollinations Flux, which needs no key)');
+    var base = entry.base;
+    if (!base) throw new Error(entry.label + ' has no gateway base in the catalog - refresh the catalog');
+    var headers = { 'authorization': 'Bearer ' + zenKey, 'content-type': 'application/json' };
+    var google = /\/google\/v1beta/i.test(base);
+    var url, body;
+    if (google) {
+      url = base + '/models/' + encodeURIComponent(entry.id) + ':generateContent';
+      body = { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } };
+    } else {
+      url = base + '/images/generations';
+      body = { model: entry.id, prompt: prompt, n: 1, size: w + 'x' + h, response_format: 'b64_json' };
+    }
+    var res = await apiFetchBinary(url, { method: 'POST', headers: headers, body: JSON.stringify(body), contentType: 'application/json' }, opts.signal, 240000);
+    if (!res.ok && !google && entry.canon) {
+      var e1 = await readBinError(res);
+      if (/model|not found|unknown|unavailable|invalid/i.test(e1.message)) {
+        body.model = entry.canon;
+        res = await apiFetchBinary(url, { method: 'POST', headers: headers, body: JSON.stringify(body), contentType: 'application/json' }, opts.signal, 240000);
+      } else throw new Error(entry.label + ' HTTP ' + res.status + ': ' + e1.message);
+    }
+    if (!res.ok) { var e2 = await readBinError(res); throw new Error(entry.label + ' HTTP ' + res.status + ': ' + e2.message); }
+    var j = await res.json();
+    var got = extractImageFromResponse(j);
+    if (!got) throw new Error(entry.label + ' returned no image (' + describeJsonKeys(j) + ')');
+    if (got.url) {
+      var dl = await apiFetchBinary(got.url, { method: 'GET' }, opts.signal, 180000);
+      if (!dl.ok) { var de = await readBinError(dl); throw new Error(entry.label + ' image download HTTP ' + dl.status + ': ' + de.message); }
+      var dmime = String(dl.headers.get('content-type') || got.mime || 'image/png').split(';')[0];
+      return { blob: new Blob([dl.bytes], { type: dmime }), mime: dmime, ext: imageExtForMedia(dmime), prompt: prompt, width: w, height: h, model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api };
+    }
+    var mime = got.mime || 'image/png';
+    return { blob: bytesToBlob(b64ToBytes(got.b64), mime), mime: mime, ext: imageExtForMedia(mime), prompt: prompt, width: w, height: h, model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api };
+  }
+
+  function pcmToWav(pcm, rate, channels) {
+    var bytes = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm);
+    var ch = channels || 1;
+    var sr = rate || 24000;
+    var header = new ArrayBuffer(44);
+    var v = new DataView(header);
+    var writeStr = function (off, s) { for (var i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, 'RIFF'); v.setUint32(4, 36 + bytes.length, true); writeStr(8, 'WAVE'); writeStr(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, ch, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * ch * 2, true);
+    v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
+    writeStr(36, 'data'); v.setUint32(40, bytes.length, true);
+    var out = new Uint8Array(44 + bytes.length);
+    out.set(new Uint8Array(header), 0); out.set(bytes, 44);
+    return out;
+  }
+
+  async function generateSpeechMedia(opts) {
+    opts = opts || {};
+    var entry = mediaEntry('speech', opts.modelId);
+    if (!entry) throw new Error('Pick a speech model - refresh the catalog in Engine');
+    var text = String(opts.text || '').trim();
+    if (!text) throw new Error('Type the text to speak');
+    var zenKey = String((state.settings && state.settings.zenKey) || '').trim();
+    if (!zenKey) throw new Error(entry.label + ' needs your OpenCode Zen API key - add it in Engine');
+    if (!entry.base) throw new Error(entry.label + ' has no gateway base in the catalog');
+    var outs = entry.outputs || [];
+    var fmt = 'mp3';
+    if (outs.indexOf('audio/mpeg') >= 0) fmt = 'mp3';
+    else if (outs.indexOf('audio/wav') >= 0) fmt = 'wav';
+    else if (outs.indexOf('audio/pcm') >= 0) fmt = 'pcm';
+    var body = { model: entry.id, input: text.slice(0, 4096), voice: String(opts.voice || 'alloy'), response_format: fmt };
+    var res = await apiFetchBinary(entry.base + '/audio/speech', {
+      method: 'POST', headers: { 'authorization': 'Bearer ' + zenKey, 'content-type': 'application/json' },
+      body: JSON.stringify(body), contentType: 'application/json'
+    }, opts.signal, 180000);
+    if (!res.ok) { var e = await readBinError(res); throw new Error(entry.label + ' HTTP ' + res.status + ': ' + e.message); }
+    var bytes = res.bytes;
+    var ct = lower(res.headers.get('content-type') || '');
+    if (ct.indexOf('json') >= 0) {
+      var j = await res.json();
+      if (j && j.error) throw new Error(entry.label + ': ' + String(j.error.message || JSON.stringify(j.error)));
+      var b = j && (j.audio || j.audio_base64 || j.b64_json || (Array.isArray(j.data) && (j.data[0] && (j.data[0].b64_json || j.data[0].audio))));
+      if (!b) throw new Error(entry.label + ' returned JSON, not audio (' + describeJsonKeys(j) + ')');
+      bytes = b64ToBytes(typeof b === 'string' ? b : (b.data || ''));
+    }
+    var mime = 'audio/mpeg', ext = 'mp3';
+    if (fmt === 'pcm' && ct.indexOf('wav') < 0) { bytes = pcmToWav(bytes, 24000, 1); mime = 'audio/wav'; ext = 'wav'; }
+    else if (fmt === 'wav' || ct.indexOf('wav') >= 0) { mime = 'audio/wav'; ext = 'wav'; }
+    return { blob: bytesToBlob(bytes, mime), mime: mime, ext: ext, model: entry.id, route: 'OpenCode Zen \u00b7 speech', prompt: text.slice(0, 300) };
+  }
+
+  function buildMultipart(fields, file) {
+    var boundary = '----oci' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    var enc = new TextEncoder();
+    var parts = [];
+    Object.keys(fields || {}).forEach(function (k) {
+      parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + String(fields[k]) + '\r\n'));
+    });
+    if (file) {
+      parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + (file.field || 'file') + '"; filename="' + String(file.name || 'audio.mp3').replace(/"/g, '') + '"\r\nContent-Type: ' + (file.mime || 'application/octet-stream') + '\r\n\r\n'));
+      parts.push(file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes));
+      parts.push(enc.encode('\r\n'));
+    }
+    parts.push(enc.encode('--' + boundary + '--\r\n'));
+    var total = 0;
+    parts.forEach(function (p) { total += p.length; });
+    var out = new Uint8Array(total);
+    var off = 0;
+    parts.forEach(function (p) { out.set(p, off); off += p.length; });
+    return { bytes: out, base64: bytesToB64(out), contentType: 'multipart/form-data; boundary=' + boundary };
+  }
+
+  async function transcribeAudioMedia(opts) {
+    opts = opts || {};
+    var entry = mediaEntry('transcription', opts.modelId);
+    if (!entry) throw new Error('Pick a transcription model - refresh the catalog in Engine');
+    var zenKey = String((state.settings && state.settings.zenKey) || '').trim();
+    if (!zenKey) throw new Error(entry.label + ' needs your OpenCode Zen API key - add it in Engine');
+    if (!opts.bytes || !opts.bytes.length) throw new Error('Pick an audio file first');
+    var mp = buildMultipart({ model: entry.id, response_format: 'json' }, { field: 'file', name: opts.name || 'audio.mp3', mime: opts.mime || 'audio/mpeg', bytes: opts.bytes });
+    var res = await apiFetchBinary(entry.base + '/audio/transcriptions', {
+      method: 'POST', headers: { 'authorization': 'Bearer ' + zenKey }, bodyBase64: mp.base64, contentType: mp.contentType
+    }, opts.signal, 180000);
+    if (!res.ok) { var e = await readBinError(res); throw new Error(entry.label + ' HTTP ' + res.status + ': ' + e.message); }
+    var j = await res.json();
+    if (j && j.error) throw new Error(entry.label + ': ' + String(j.error.message || JSON.stringify(j.error)));
+    var text = String((j && (j.text || j.transcript)) || '').trim();
+    if (!text) throw new Error(entry.label + ' returned no transcript (' + describeJsonKeys(j) + ')');
+    return { text: text, model: entry.id, route: 'OpenCode Zen \u00b7 transcriptions' };
+  }
+
+  function videoB64Of(j) {
+    if (!j || typeof j !== 'object') return '';
+    var cands = [j.video_base64, j.video_b64, j.b64_json];
+    for (var i = 0; i < cands.length; i++) if (typeof cands[i] === 'string' && cands[i].length > 64) return cands[i];
+    var arrs = [j.outputs, j.output, j.result, j.data, j.videos];
+    for (var a = 0; a < arrs.length; a++) {
+      var arr = Array.isArray(arrs[a]) ? arrs[a] : (arrs[a] && typeof arrs[a] === 'object' ? [arrs[a]] : []);
+      for (var k = 0; k < arr.length; k++) {
+        var it = arr[k] || {};
+        if (typeof it.video_base64 === 'string') return it.video_base64;
+        var inl = it.inlineData || it.inline_data || (it.content && (it.content.inlineData || it.content.inline_data)) || null;
+        if (inl && typeof (inl.data || '') === 'string' && /video/i.test(String(inl.mimeType || inl.mime_type || 'video'))) return inl.data;
+        var deep = videoB64Of(it);
+        if (deep) return deep;
+      }
+    }
+    return '';
+  }
+  function videoUrlOf(j) {
+    if (!j || typeof j !== 'object') return '';
+    var cand = [j.video_url, j.url, j.output_url, j.download_url, j.video && j.video.url,
+      j.result && j.result.url, j.result && j.result.video_url, j.output && j.output.url, j.asset && j.asset.url];
+    for (var i = 0; i < cand.length; i++) if (typeof cand[i] === 'string' && /^https?:\/\//i.test(cand[i])) return cand[i];
+    var arrs = [j.output, j.videos, j.data, j.outputs, j.result];
+    for (var a = 0; a < arrs.length; a++) {
+      var arr = Array.isArray(arrs[a]) ? arrs[a] : (arrs[a] && typeof arrs[a] === 'object' ? [arrs[a]] : []);
+      for (var k = 0; k < arr.length; k++) { var u = videoUrlOf(arr[k]); if (u) return u; }
+    }
+    return '';
+  }
+  function videoJobId(j) {
+    if (!j || typeof j !== 'object') return '';
+    return String(j.id || j.request_id || j.task_id || j.job_id || j.operation_id || j.name || (j.job && j.job.id) || (j.operation && j.operation.name) || '');
+  }
+  function videoStatusOf(j) {
+    var st = lower(j && (j.status || (j.job && j.job.status) || (j.operation && j.operation.status) || (j.result && j.result.status) || j.state));
+    if (/complete|succeed|done|finished|ready/.test(st)) return 'done';
+    if (/fail|error|cancel|expired|reject/.test(st)) return 'failed';
+    return 'pending';
+  }
+  function videoSubmitSpec(entry, prompt, seconds) {
+    var base = entry.base, path = entry.path || '';
+    var secs = clamp(Number(seconds) || 8, 4, 30);
+    if (/\/xai\//i.test(base)) return { flavor: 'xai', url: base + '/videos/generations', body: { model: entry.id, prompt: prompt, duration: secs } };
+    if (/\/minimax/i.test(base)) return { flavor: 'minimax', url: base + (path || '/v2/video_generation'), body: { model: entry.id, prompt: prompt } };
+    if (/\/google\//i.test(base)) return { flavor: 'google', url: base + (path || '/interactions'), body: { model: entry.id, input: prompt } };
+    return { flavor: 'openai', url: base + (path || '/videos'), body: { model: entry.id, prompt: prompt, seconds: String(secs), size: '1280x720' } };
+  }
+  function videoPollUrls(entry, flavor, id) {
+    var base = entry.base, path = entry.path || '', enc = encodeURIComponent(id);
+    if (flavor === 'xai') return [base + '/videos/' + enc];
+    if (flavor === 'google') return [base + '/interactions/' + enc];
+    if (flavor === 'minimax') return [base + (path || '/v2/video_generation') + '/' + enc, base + '/v2/query/video_generation?task_id=' + enc, base + '/v1/query/video_generation?task_id=' + enc];
+    return [base + '/videos/' + enc];
+  }
+  async function generateVideoMedia(opts) {
+    opts = opts || {};
+    var entry = mediaEntry('video', opts.modelId);
+    if (!entry) throw new Error('Pick a video model - refresh the catalog in Engine');
+    var prompt = String(opts.prompt || '').trim();
+    if (!prompt) throw new Error('Type a prompt for the video');
+    var key = String((state.settings && state.settings.zenKey) || '').trim();
+    if (!key) throw new Error(entry.label + ' needs your OpenCode Zen API key - add it in Engine');
+    if (!entry.base) throw new Error(entry.label + ' has no gateway base in the catalog');
+    var hdr = { authorization: 'Bearer ' + key, 'content-type': 'application/json' };
+    var spec = videoSubmitSpec(entry, prompt, opts.seconds);
+    var res = await apiFetchBinary(spec.url, { method: 'POST', headers: hdr, body: JSON.stringify(spec.body), contentType: 'application/json' }, opts.signal, 120000);
+    if (!res.ok) { var e = await readBinError(res); throw new Error(entry.label + ' submit HTTP ' + res.status + ': ' + e.message); }
+    var j = await res.json();
+    var id = videoJobId(j);
+    var b64 = videoB64Of(j);
+    if (b64) return { blob: bytesToBlob(b64ToBytes(b64), 'video/mp4'), mime: 'video/mp4', ext: 'mp4', model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api, prompt: prompt, jobId: id };
+    var url = videoUrlOf(j);
+    if (url) {
+      var dl0 = await apiFetchBinary(url, { method: 'GET', headers: { authorization: 'Bearer ' + key } }, opts.signal, 240000);
+      if (!dl0.ok) dl0 = await apiFetchBinary(url, { method: 'GET' }, opts.signal, 240000);
+      if (!dl0.ok) { var de0 = await readBinError(dl0); throw new Error(entry.label + ' video download HTTP ' + dl0.status + ': ' + de0.message); }
+      return { blob: new Blob([dl0.bytes], { type: String(dl0.headers.get('content-type') || 'video/mp4').split(';')[0] }), mime: 'video/mp4', ext: 'mp4', model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api, prompt: prompt, jobId: id };
+    }
+    if (!id) throw new Error(entry.label + ': gateway did not return a job id (' + describeJsonKeys(j) + ')');
+    var deadline = Date.now() + Math.min(240000, Math.max(20000, Number(opts.timeoutMs) || 180000));
+    var polls = 0;
+    while (Date.now() < deadline) {
+      await sleep(opts.pollMs != null ? opts.pollMs : 4000);
+      if (opts.signal && opts.signal.aborted) { var ae = new Error('Aborted'); ae.name = 'AbortError'; throw ae; }
+      polls++;
+      if (opts.onStatus) opts.onStatus(entry.label + ': rendering\u2026 (' + (polls * 4) + 's)');
+      var urls = videoPollUrls(entry, spec.flavor, id);
+      var pj = null;
+      for (var u = 0; u < urls.length; u++) {
+        var pr = await apiFetchBinary(urls[u], { method: 'GET', headers: { authorization: 'Bearer ' + key } }, opts.signal, 60000);
+        if (pr.ok) { pj = await pr.json(); break; }
+        if (pr.status === 404) continue;
+        var pe = await readBinError(pr);
+        throw new Error(entry.label + ' poll HTTP ' + pr.status + ': ' + pe.message);
+      }
+      if (!pj) continue;
+      var st = videoStatusOf(pj);
+      if (st === 'failed') throw new Error(entry.label + ' job ' + id + ' failed (' + describeJsonKeys(pj) + ')');
+      var b2 = videoB64Of(pj);
+      if (b2) return { blob: bytesToBlob(b64ToBytes(b2), 'video/mp4'), mime: 'video/mp4', ext: 'mp4', model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api, prompt: prompt, jobId: id };
+      var u2 = videoUrlOf(pj);
+      if (u2) {
+        var dl = await apiFetchBinary(u2, { method: 'GET', headers: { authorization: 'Bearer ' + key } }, opts.signal, 240000);
+        if (!dl.ok) dl = await apiFetchBinary(u2, { method: 'GET' }, opts.signal, 240000);
+        if (!dl.ok) { var de = await readBinError(dl); throw new Error(entry.label + ' video download HTTP ' + dl.status + ': ' + de.message); }
+        return { blob: new Blob([dl.bytes], { type: String(dl.headers.get('content-type') || 'video/mp4').split(';')[0] }), mime: 'video/mp4', ext: 'mp4', model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api, prompt: prompt, jobId: id };
+      }
+      if (st === 'done') {
+        var cr = await apiFetchBinary(entry.base + '/videos/' + encodeURIComponent(id) + '/content', { method: 'GET', headers: { authorization: 'Bearer ' + key } }, opts.signal, 240000);
+        if (cr.ok && cr.bytes.length > 0) return { blob: new Blob([cr.bytes], { type: String(cr.headers.get('content-type') || 'video/mp4').split(';')[0] }), mime: 'video/mp4', ext: 'mp4', model: entry.id, route: 'OpenCode Zen \u00b7 ' + entry.api, prompt: prompt, jobId: id };
+        throw new Error(entry.label + ' finished but returned no downloadable video (' + describeJsonKeys(pj) + ')');
+      }
+    }
+    throw new Error(entry.label + ': video job ' + id + ' did not finish in time - it may still complete at the provider');
+  }
+
+  var mediaBlobs = new Map();   // rec.id -> { blob, objUrl, name }
+  var mediaBusy = false;
+  var transcribeBusy = false;
+  var mediaTab = 'image';
+  var mediaModelSel = { image: '', video: '', speech: '', transcription: '' };
+  var mediaStatusText = '';
+  var lastMediaResult = null;
+
+  function mediaRecName(rec) {
+    var stamp = new Date(rec.at || Date.now()).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    return rec.kind + '-' + stamp + '-' + String(rec.id || 'x').slice(-4) + '.' + (rec.ext || 'bin');
+  }
+  function mediaSrcFor(rec) {
+    var mem = mediaBlobs.get(rec.id);
+    if (mem && mem.objUrl) return mem.objUrl;
+    if (rec.native) return ATTACH_URL_BASE + encodeURIComponent(rec.refId || rec.id);
+    return '';
+  }
+  async function hydrateMediaRec(rec) {
+    if (mediaBlobs.has(rec.id)) return mediaBlobs.get(rec.id);
+    if (rec.native) return { url: ATTACH_URL_BASE + encodeURIComponent(rec.refId || rec.id), remote: true };
+    try {
+      var blob = await idbGet('media:' + rec.id);
+      if (blob) {
+        var objUrl = URL.createObjectURL(blob);
+        var entry = { blob: blob, objUrl: objUrl, name: mediaRecName(rec) };
+        mediaBlobs.set(rec.id, entry);
+        return entry;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function releaseMedia(id) {
+    var mem = mediaBlobs.get(id);
+    if (mem) {
+      try { if (mem.objUrl) URL.revokeObjectURL(mem.objUrl); } catch (e) {}
+      mediaBlobs.delete(id);
+    }
+    try { idbDel('media:' + id); } catch (e) {}
+  }
+  async function persistMediaResult(kind, res) {
+    var id = uid('med');
+    var ext = res.ext || 'bin';
+    var mime = res.mime || 'application/octet-stream';
+    var name = mediaRecName({ id: id, kind: kind, ext: ext, at: Date.now() });
+    var rec = {
+      id: id, kind: kind, model: String(res.model || ''), label: String(res.model || ''), prompt: String(res.prompt || '').slice(0, 600),
+      at: Date.now(), native: false, refId: id, mime: mime, ext: ext, size: res.blob ? res.blob.size : 0
+    };
+    var ref = await nativeStoreBlob(name, mime, kind + ':' + id, res.blob);
+    if (ref && ref.id) { rec.native = true; rec.refId = ref.id; }
+    else { try { await idbPut('media:' + id, res.blob); } catch (e) {} }
+    var objUrl = URL.createObjectURL(res.blob);
+    mediaBlobs.set(id, { blob: res.blob, objUrl: objUrl, name: name });
+    state.media.unshift(rec);
+    while (state.media.length > MEDIA_MAX) { var old = state.media.pop(); releaseMedia(old.id); }
+    saveState();
+    return rec;
+  }
+  async function saveMediaRec(rec) {
+    var mem = mediaBlobs.get(rec.id);
+    if (!mem) mem = await hydrateMediaRec(rec);
+    if (!mem) { toast('The generated file is no longer on this phone'); return; }
+    if (rec.native) { downloadRemote(ATTACH_URL_BASE + encodeURIComponent(rec.refId || rec.id), mediaRecName(rec), rec.mime); return; }
+    if (mem.blob) await saveBlob(mediaRecName(rec), rec.mime, mem.blob);
+  }
+
+  function mediaModelOptions(kind, selected) {
+    var list = mediaModels(kind);
+    return list.map(function (e) {
+      var bits = [e.free ? 'free' : (e.price || 'paid')];
+      return '<option value="' + esc(e.id) + '"' + (selected === e.id ? ' selected' : '') + '>' + esc(e.label) + ' \u00b7 ' + esc(bits.join(' · ')) + '</option>';
+    }).join('');
+  }
+  function defaultMediaModel(kind) {
+    var list = mediaModels(kind);
+    if (!list.length) return '';
+    for (var i = 0; i < list.length; i++) if (list[i].id === mediaModelSel[kind]) return list[i].id;
+    var free = list.filter(function (e) { return e.free; });
+    return (free[0] || list[0]).id;
+  }
+  function renderMediaHistory() {
+    var box = document.getElementById('mediaHistory');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!state.media.length) {
+      var e = el('div', 'card-sub'); e.textContent = 'No generated images, videos or audio yet.';
+      box.appendChild(e);
+      return;
+    }
+    state.media.slice(0, 12).forEach(function (rec) {
+      var card = el('div', 'media-card');
+      var head = el('div', 'media-card-head');
+      var title = el('div', 'media-card-title'); title.textContent = (rec.kind === 'image' ? 'Image' : rec.kind === 'video' ? 'Video' : 'Audio') + ' \u00b7 ' + (MODELS[rec.model] ? MODELS[rec.model].label : rec.model || rec.id);
+      head.appendChild(title);
+      var meta = el('div', 'media-card-meta'); meta.textContent = relTime(rec.at) + ' \u00b7 ' + fmtBytes(rec.size || 0);
+      head.appendChild(meta);
+      card.appendChild(head);
+      if (rec.prompt) { var pr = el('div', 'media-prompt'); pr.textContent = rec.prompt; card.appendChild(pr); }
+      var src = mediaSrcFor(rec);
+      var view = el('div', 'media-view');
+      var show = function (url, remote) {
+        view.innerHTML = '';
+        if (rec.kind === 'image') {
+          var img = el('img', 'media-img'); img.src = url; img.alt = rec.prompt || 'generated image'; view.appendChild(img);
+        } else if (rec.kind === 'video') {
+          var v = el('video', 'media-video'); v.controls = true; v.playsInline = true; v.preload = 'metadata'; v.src = url; view.appendChild(v);
+        } else {
+          var a = el('audio', 'media-audio'); a.controls = true; a.preload = 'metadata'; a.src = url; view.appendChild(a);
+        }
+      };
+      if (src) show(src, rec.native);
+      else {
+        var load = button('Load ' + rec.kind, function () {
+          hydrateMediaRec(rec).then(function (entry) {
+            if (!entry) { toast('File no longer on this phone'); return; }
+            show(entry.url || entry.objUrl, entry.remote);
+            load.remove();
+          }).catch(function () { toast('Could not load the file'); });
+        }, 'btn small');
+        view.appendChild(load);
+      }
+      card.appendChild(view);
+      var actions = el('div', 'row');
+      actions.appendChild(button('Save to Downloads', function () { saveMediaRec(rec); }, 'btn small primary'));
+      actions.appendChild(button('Share', function () {
+        var n = native();
+        if (n && n.shareFile && rec.native) { try { n.shareFile(rec.refId, rec.mime, mediaRecName(rec)); toast('Sharing…'); return; } catch (x) {} }
+        if (n && n.shareFile && mediaBlobs.get(rec.id) && mediaBlobs.get(rec.id).blob) {
+          var b = mediaBlobs.get(rec.id).blob;
+          b.arrayBuffer().then(function (buf) {
+            var u8 = new Uint8Array(buf);
+            var id = n.recordStart(mediaRecName(rec), rec.mime, rec.kind + ':share');
+            if (!id) { toast('Could not share'); return; }
+            var bin = '';
+            for (var i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(u8.length, i + 0x8000)));
+            n.recordChunk(id, btoa(bin)); n.recordEnd(id);
+            try { n.shareFile(id, rec.mime, mediaRecName(rec)); toast('Sharing…'); } catch (x) {}
+          });
+          return;
+        }
+        toast('Sharing uses the Android share sheet inside the app');
+      }, 'btn small'));
+      actions.appendChild(button('Delete', function () {
+        state.media = state.media.filter(function (m) { return m.id !== rec.id; });
+        releaseMedia(rec.id);
+        saveState();
+        renderMediaHistory();
+      }, 'btn small danger'));
+      card.appendChild(actions);
+      box.appendChild(card);
+    });
+  }
+
+  function renderMedia() {
+    var root = document.getElementById('media');
+    if (!root) return;
+    if (mediaTab !== 'image' && mediaTab !== 'video' && mediaTab !== 'audio') mediaTab = 'image';
+    var kind = mediaTab === 'audio' ? 'speech' : mediaTab;
+    var modelId = defaultMediaModel(kind);
+    var sel = mediaModelSel[kind];
+    if (!sel || !mediaEntry(kind, sel)) sel = modelId;
+    mediaModelSel[kind] = sel;
+    var isImage = mediaTab === 'image', isVideo = mediaTab === 'video', isAudio = mediaTab === 'audio';
+    var sizeOpts = [[1024, 1024], [1024, 1536], [1536, 1024], [512, 512]].map(function (p) { return '<option value="' + p[0] + 'x' + p[1] + '">' + p[0] + ' \u00d7 ' + p[1] + '</option>'; }).join('');
+    var secOpts = [6, 8, 10, 15].map(function (n) { return '<option value="' + n + '">' + n + ' s</option>'; }).join('');
+    var voiceOpts = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'].map(function (v) { return '<option value="' + v + '">' + v + '</option>'; }).join('');
+    var seg = '<div class="seg">' +
+      '<button type="button" class="seg-btn' + (isImage ? ' active' : '') + '" data-mtab="image">Image</button>' +
+      '<button type="button" class="seg-btn' + (isVideo ? ' active' : '') + '" data-mtab="video">Video</button>' +
+      '<button type="button" class="seg-btn' + (isAudio ? ' active' : '') + '" data-mtab="audio">Audio</button>' +
+      '</div>';
+    var html = seg +
+      '<div class="card">' +
+        '<div class="card-title">' + (isImage ? 'Image generation' : isVideo ? 'Video generation' : 'Speech (text to audio)') + '</div>' +
+        '<div class="card-sub">' + (isImage
+          ? 'Real image models from the live OpenCode catalog (GPT Image 2.5 Sunburst, Nano Banana 3, Seedream 5.5, Grok Imagine, MiniMax H3 Image, Muse Image 2). They call the Zen gateway with your Zen key (Engine). Pollinations Flux is keyless.'
+          : isVideo
+            ? 'Real video models from the catalog (Veo 3.1, Seedance 2.5, MiniMax H3, Grok Imagine Video, Muse Video, Gemini Omni). Jobs submit, poll and download the finished MP4; a Zen key is required. The free canvas studio (Engine) records 10-30 minute videos without a key.'
+            : 'Real speech models from the catalog (Kokoro 82M, Sonic 3, Grok Voice TTS, Gemini TTS, Voxtral). They return playable audio; a Zen key is required.') +
+        '</div>' +
+        '<label class="field-label" for="mediaModel">Model</label>' +
+        '<select id="mediaModel" class="field">' + mediaModelOptions(kind, sel) + '</select>' +
+        '<label class="field-label" for="mediaPrompt">' + (isAudio ? 'Text to speak' : 'Prompt') + '</label>' +
+        '<textarea id="mediaPrompt" class="field media-prompt-input" rows="3" placeholder="' + (isImage ? 'A red fox in fresh snow at golden hour, sharp fur, 50mm photo' : isVideo ? 'A paper boat drifting down a rainy neon street, cinematic slow pan' : 'Hello from OpenCode Infinite. This is a real text to speech model.') + '"></textarea>' +
+        (isImage ? '<label class="field-label" for="mediaSize">Size</label><select id="mediaSize" class="field">' + sizeOpts + '</select>' : '') +
+        (isVideo ? '<label class="field-label" for="mediaSecs">Length</label><select id="mediaSecs" class="field">' + secOpts + '</select>' : '') +
+        (isAudio ? '<label class="field-label" for="mediaVoice">Voice</label><select id="mediaVoice" class="field">' + voiceOpts + '</select>' : '') +
+        '<div class="row"><button id="mediaRun" class="btn primary" type="button"' + (mediaBusy ? ' disabled' : '') + '>' + (mediaBusy ? 'Working\u2026' : (isImage ? 'Generate image' : isVideo ? 'Generate video' : 'Generate speech')) + '</button></div>' +
+        '<div class="card-status" id="mediaStatus">' + esc(mediaStatusText || (isImage ? 'Pick a model and write a prompt.' : 'Needs your OpenCode Zen key in Engine.')) + '</div>' +
+      '</div>' +
+      (isAudio ? '<div class="card">' +
+        '<div class="card-title">Transcribe audio (speech to text)</div>' +
+        '<div class="card-sub">Real transcription models from the catalog: Whisper Large v3 / Turbo, GPT Transcribe, Gemini Transcribe 1, Voxtral. Upload a recording and get the text back.</div>' +
+        '<label class="field-label" for="transcribeModel">Model</label>' +
+        '<select id="transcribeModel" class="field">' + mediaModelOptions('transcription', mediaModelSel.transcription || '') + '</select>' +
+        '<input id="transcribeFile" type="file" accept="audio/*" class="field">' +
+        '<div class="row"><button id="transcribeRun" class="btn" type="button"' + (transcribeBusy ? ' disabled' : '') + '>' + (transcribeBusy ? 'Transcribing\u2026' : 'Transcribe file') + '</button></div>' +
+        '<div class="card-status" id="transcribeStatus">' + esc(transcribeBusy ? 'Uploading to the transcription model…' : 'Pick an audio file first.') + '</div>' +
+        '<div id="transcribeOut" class="media-transcript"></div>' +
+      '</div>' : '') +
+      '<div class="card"><div class="card-title">Recent media</div><div id="mediaHistory" class="media-history"></div></div>';
+    root.innerHTML = html;
+    var segBtns = root.querySelectorAll('.seg-btn');
+    for (var i = 0; i < segBtns.length; i++) {
+      (function (b) { b.addEventListener('click', function () { mediaTab = b.getAttribute('data-mtab'); mediaStatusText = ''; renderMedia(); }); })(segBtns[i]);
+    }
+    var msel = document.getElementById('mediaModel');
+    if (msel) msel.addEventListener('change', function () { mediaModelSel[kind] = msel.value; });
+    var run = document.getElementById('mediaRun');
+    if (run) run.addEventListener('click', runMediaJob);
+    var tsel = document.getElementById('transcribeModel');
+    if (tsel) tsel.addEventListener('change', function () { mediaModelSel.transcription = tsel.value; });
+    var trun = document.getElementById('transcribeRun');
+    if (trun) trun.addEventListener('click', runTranscribeJob);
+    renderMediaHistory();
+  }
+
+  async function runMediaJob() {
+    if (mediaBusy) return;
+    var kind = mediaTab === 'audio' ? 'speech' : mediaTab;
+    var modelEl = document.getElementById('mediaModel');
+    var promptEl = document.getElementById('mediaPrompt');
+    var modelId = modelEl ? modelEl.value : '';
+    var prompt = promptEl ? String(promptEl.value || '').trim() : '';
+    if (!prompt) { mediaStatusText = 'Type a prompt first.'; renderMedia(); return; }
+    mediaModelSel[kind] = modelId;
+    mediaBusy = true;
+    mediaStatusText = 'Starting ' + (kind === 'image' ? 'image' : kind === 'video' ? 'video job' : 'speech synthesis') + '\u2026';
+    var st = document.getElementById('mediaStatus');
+    var run = document.getElementById('mediaRun');
+    if (run) { run.disabled = true; run.textContent = 'Working\u2026'; }
+    if (st) st.textContent = mediaStatusText;
+    try {
+      var res;
+      if (kind === 'image') {
+        var sz = (document.getElementById('mediaSize') || {}).value || '1024x1024';
+        var parts = sz.split('x');
+        res = await generateImageMedia({ modelId: modelId, prompt: prompt, width: Number(parts[0]), height: Number(parts[1]) });
+      } else if (kind === 'video') {
+        var secs = Number((document.getElementById('mediaSecs') || {}).value || 8);
+        res = await generateVideoMedia({
+          modelId: modelId, prompt: prompt, seconds: secs,
+          onStatus: function (t) { mediaStatusText = t; var s2 = document.getElementById('mediaStatus'); if (s2) s2.textContent = t; }
+        });
+      } else {
+        var voice = (document.getElementById('mediaVoice') || {}).value || 'alloy';
+        res = await generateSpeechMedia({ modelId: modelId, text: prompt, voice: voice });
+      }
+      await persistMediaResult(kind, res);
+      mediaStatusText = 'Done \u00b7 ' + (res.route || res.model) + ' \u00b7 ' + fmtBytes(res.blob ? res.blob.size : 0);
+      lastMediaResult = res;
+    } catch (e) {
+      mediaStatusText = 'Error: ' + shortErr(e);
+    } finally {
+      mediaBusy = false;
+      if (document.getElementById('media')) renderMedia();
+    }
+  }
+  async function runTranscribeJob() {
+    if (transcribeBusy) return;
+    var sel = document.getElementById('transcribeModel');
+    var fi = document.getElementById('transcribeFile');
+    var out = document.getElementById('transcribeOut');
+    var st = document.getElementById('transcribeStatus');
+    var f = fi && fi.files && fi.files[0];
+    if (!sel || !sel.value) { if (st) st.textContent = 'No transcription model in the catalog - refresh the catalog.'; return; }
+    if (!f) { if (st) st.textContent = 'Pick an audio file first.'; return; }
+    mediaModelSel.transcription = sel.value;
+    transcribeBusy = true;
+    if (st) st.textContent = 'Uploading ' + f.name + ' (' + fmtBytes(f.size) + ')\u2026';
+    try {
+      var bytes = new Uint8Array(await f.arrayBuffer());
+      var res = await transcribeAudioMedia({ modelId: sel.value, bytes: bytes, name: f.name, mime: f.type || 'audio/mpeg' });
+      if (out) out.textContent = res.text;
+      if (st) st.textContent = 'Done \u00b7 ' + res.route + ' \u00b7 ' + res.text.length + ' chars';
+    } catch (e) {
+      if (st) st.textContent = 'Error: ' + shortErr(e);
+    } finally {
+      transcribeBusy = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ v2.9 model health probes
+  var healthResults = {};
+  async function probeModel(id) {
+    var prev = state.model;
+    var prevAbort = state.abort;
+    state.abort = null;
+    state.model = id;
+    var chat = { id: 'probe', title: 'probe', created: Date.now(), updated: Date.now(), messages: [{ id: 'u1', role: 'user', text: 'Reply with exactly: ok', at: Date.now() }] };
+    var assistant = { id: 'a1', role: 'assistant', text: '', at: Date.now(), pending: true, status: 'Testing\u2026', meta: { model: id } };
+    var t0 = Date.now();
+    try {
+      await streamReply(chat, assistant, {});
+      if (!String(assistant.text || '').trim()) throw new Error('empty reply');
+      return { state: 'ok', msg: 'replied in ' + (Date.now() - t0) + ' ms: "' + String(assistant.text).replace(/\s+/g, ' ').slice(0, 48) + '"', ms: Date.now() - t0 };
+    } catch (e) {
+      if (e && e.name === 'AbortError') return { state: 'skip', msg: 'aborted', ms: Date.now() - t0 };
+      return { state: 'fail', msg: shortErr(e), ms: Date.now() - t0 };
+    } finally {
+      state.model = prev;
+      state.abort = prevAbort;
+    }
+  }
+  function healthScopeIds(scope) {
+    var s = state.settings || {};
+    var out = [];
+    var add = function (id) { if (id && MODELS[id] && out.indexOf(id) < 0) out.push(id); };
+    if (scope === 'picked') { add(state.model); return out; }
+    if (scope === 'chain') {
+      add(state.model);
+      (s.fallbackChain || DEFAULT_FALLBACK_CHAIN).forEach(function (c) { if (c === 'local') Object.keys(MODELS).forEach(function (id) { if (MODELS[id].kind === 'ollama') add(id); }); else add(c); });
+      return out.slice(0, 8);
+    }
+    // 'configured': picked + free models + models whose brand key is saved
+    add(state.model);
+    Object.keys(MODELS).forEach(function (id) {
+      var m = MODELS[id];
+      if (!m) return;
+      if (m.free && (m.kind === 'free' || m.kind === 'llm7' || m.kind === 'zen-free' || (m.kind === 'catalog' && m.free))) add(id);
+      else if (m.kind === 'openai' && (s.openaiKey || s.zenKey)) add(id);
+      else if (m.kind === 'anthropic' && (s.anthropicKey || s.zenKey)) add(id);
+      else if (m.kind === 'google' && (s.geminiKey || s.zenKey)) add(id);
+      else if (m.kind === 'xai' && (s.xaiKey || s.zenKey)) add(id);
+      else if (m.kind === 'deepseek' && (s.deepseekKey || s.zenKey)) add(id);
+      else if (m.kind === 'zen' && s.zenKey) add(id);
+      else if (m.kind === 'catalog' && s.zenKey) add(id);
+      else if (m.kind === 'ollama') add(id);
+    });
+    return out.slice(0, 24);
+  }
+  async function runHealthScope(scope) {
+    var ids = healthScopeIds(scope);
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      healthResults[id] = { state: 'testing', msg: 'testing\u2026', ms: 0 };
+      renderHealthInto();
+      healthResults[id] = await probeModel(id);
+      renderHealthInto();
+    }
+  }
+  function renderHealthInto() {
+    var box = document.getElementById('healthResults');
+    if (!box) return;
+    var ids = Object.keys(healthResults);
+    if (!ids.length) { box.innerHTML = '<div class="card-sub">No tests run yet. "Test picked model" sends one tiny real request to the picked model; "Test free + configured" probes one model at a time (free pings may spend free quota).</div>'; return; }
+    box.innerHTML = ids.map(function (id) {
+      var r = healthResults[id] || {};
+      var m = MODELS[id] || {};
+      var cls = r.state === 'ok' ? 'ok' : r.state === 'fail' ? 'fail' : r.state === 'testing' ? 'run' : 'skip';
+      return '<div class="health-row ' + cls + '"><span class="health-dot"></span><div class="health-main"><div class="health-name">' + esc(m.label || id) + ' <span class="health-id">' + esc(id) + '</span></div><div class="health-msg">' + esc(r.msg || '') + '</div></div></div>';
+    }).join('');
+  }
+
+  // ------------------------------------------------------------------ v2.9 PIN lock (device gate)
+  function pinHashOf(pin, salt) { return String(hashStr(String(salt || '') + ':' + String(pin || ''))); }
+  function setPinLock(pin) {
+    pin = String(pin || '').trim();
+    if (!/^\d{4,8}$/.test(pin)) throw new Error('PIN must be 4 to 8 digits');
+    var salt = uid('s');
+    state.settings.pinSalt = salt;
+    state.settings.pinHash = pinHashOf(pin, salt);
+    saveState();
+  }
+  function clearPinLock() { state.settings.pinHash = ''; state.settings.pinSalt = ''; saveState(); }
+  function checkPin(pin) { return !!state.settings.pinHash && pinHashOf(pin, state.settings.pinSalt) === state.settings.pinHash; }
+  function showLockScreen() {
+    var ls = document.getElementById('lockScreen');
+    if (!ls) return;
+    ls.classList.remove('hidden');
+    var inp = document.getElementById('lockPin');
+    if (inp) { inp.value = ''; try { inp.focus(); } catch (e) {} }
+  }
+  function unlockWithPin() {
+    var inp = document.getElementById('lockPin');
+    var msg = document.getElementById('lockMsg');
+    if (!inp) return;
+    if (checkPin(inp.value)) {
+      var ls = document.getElementById('lockScreen');
+      if (ls) ls.classList.add('hidden');
+      if (msg) msg.textContent = '';
+      inp.value = '';
+    } else {
+      if (msg) msg.textContent = 'Wrong PIN';
+      inp.value = '';
+      try { inp.focus(); } catch (e) {}
+    }
+  }
+
   // ------------------------------------------------------------------ runtime state (not persisted)
   var state = defaultState();
   var dom = {};
@@ -2181,14 +3825,15 @@
 
   // ------------------------------------------------------------------ views + tabs
   function showView(name) {
-    ['chats', 'chat', 'engine'].forEach(function (v) {
+    ['chats', 'chat', 'media', 'engine'].forEach(function (v) {
       var node = dom['view' + v.charAt(0).toUpperCase() + v.slice(1)];
       if (node) node.classList.toggle('hidden', v !== name);
     });
     var tabs = dom.tabbar ? dom.tabbar.querySelectorAll('.tab') : [];
+    var activeTab = name === 'media' ? 'media' : (name === 'engine' ? 'engine' : 'chats');
     for (var i = 0; i < tabs.length; i++) {
       var t = tabs[i].getAttribute('data-tab');
-      tabs[i].classList.toggle('active', (name === 'engine' && t === 'engine') || (name !== 'engine' && t === 'chats'));
+      tabs[i].classList.toggle('active', t === activeTab);
     }
   }
 
@@ -2196,6 +3841,11 @@
     if (tab === 'engine') {
       showView('engine');
       renderEngine();
+      return;
+    }
+    if (tab === 'media') {
+      showView('media');
+      renderMedia();
       return;
     }
     showView('chats');
@@ -4771,34 +6421,83 @@
   }
   function closeSheet() { dom.sheet.classList.add('hidden'); }
 
+  function modelMatchesFilter(m, filter) {
+    if (!m) return false;
+    if (filter === 'free') return !!m.free;
+    if (filter === 'local') return m.kind === 'ollama';
+    if (filter === 'zen') return m.kind === 'zen' || m.kind === 'zen-free' || m.kind === 'catalog';
+    if (filter === 'keyed') return m.kind === 'openai' || m.kind === 'anthropic' || m.kind === 'google' || m.kind === 'xai' || m.kind === 'deepseek';
+    return true;
+  }
+
+  function renderPickList(container, pickState) {
+    container.innerHTML = '';
+    var q = pickState.q, filter = pickState.filter;
+    var total = 0;
+    providersWithModels().forEach(function (provider) {
+      var ids = modelsForProvider(provider).filter(function (id) {
+        var m = MODELS[id];
+        if (!modelMatchesFilter(m, filter)) return false;
+        if (!q) return true;
+        return (id + ' ' + (m.label || '') + ' ' + provider + ' ' + (m.kind || '')).toLowerCase().indexOf(q) >= 0;
+      });
+      if (!ids.length) return;
+      total += ids.length;
+      var head = el('div', 'pick-group'); head.textContent = providerLabel(provider) + ' \u2014 ' + ids.length;
+      container.appendChild(head);
+      var list = el('div', 'pick-list');
+      ids.forEach(function (id) {
+        var m = MODELS[id];
+        var active = state.model === id;
+        var btn = el('button', 'pick' + (active ? ' active' : ''));
+        btn.type = 'button';
+        btn.setAttribute('data-model', id);
+        var main = el('div', 'pick-main');
+        var nm = el('div', 'pick-name'); nm.textContent = m.label;
+        var sb = el('div', 'pick-sub'); sb.textContent = modelSub(m);
+        main.appendChild(nm); main.appendChild(sb);
+        btn.appendChild(main);
+        if (m.free) { var tag = el('span', 'pick-tag'); tag.textContent = 'FREE'; btn.appendChild(tag); }
+        if (active) { var chk = el('span', 'pick-check'); chk.setAttribute('aria-label', 'Current'); chk.textContent = '\u2713'; btn.appendChild(chk); }
+        btn.addEventListener('click', function () { chooseModel(id); });
+        list.appendChild(btn);
+      });
+      container.appendChild(list);
+    });
+    if (!total) {
+      var empty = el('div', 'chat-empty'); empty.textContent = 'No models match that search.';
+      container.appendChild(empty);
+    }
+    var mediaHint = el('div', 'pick-media-hint');
+    mediaHint.textContent = 'Image, video, speech, transcription, embedding and decision models live in the Media tab and the Engine model health tests.';
+    container.appendChild(mediaHint);
+  }
+
   function openModelSheet() {
+    var pickState = { filter: 'all', q: '' };
     openSheet('Model', function (body) {
       var note = el('p', 'sheet-note');
-      note.innerHTML = 'These are <b>real models</b> with their real ids. The picked id is sent exactly to its own provider - <b>never</b> silently answered by a different model. <b>ChatGPT</b> (OpenAI), <b>Claude</b> (Anthropic), <b>Gemini</b> (Google), <b>Grok</b> (xAI) and <b>DeepSeek</b> call their vendor API with the key saved in Engine; with no vendor key they try OpenCode Zen with your Zen key under the same id. <b>Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon, Flint</b> and the DeepSeek fast variants are OpenCode Zen models (Zen key in Engine). <b>FREE</b> needs no key: 9 OpenCode Zen free models (public bearer), <b>Nemotron 3.5 Lightning</b> via Pollinations (openai-fast) and 3 LLM7 turbo models. If a model cannot be reached, the chat shows that model\'s key prompt or upstream error.';
+      note.innerHTML = 'These are <b>real models</b> with their real ids - the bundled OpenCode catalog plus anything new from the live Zen catalog on this phone. The picked id is sent exactly to its own provider; a different model answers only through the <b>visible fallback chain</b> in Engine, and the bubble then names the real model and the failure reason. <b>ChatGPT</b> (OpenAI), <b>Claude</b> (Anthropic), <b>Gemini</b> (Google), <b>Grok</b> (xAI) and <b>DeepSeek</b> call their vendor API with the key saved in Engine; with no vendor key they try OpenCode Zen with your Zen key under the same id. <b>Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon, Flint</b> and the DeepSeek fast variants are OpenCode Zen models (Zen key in Engine). <b>FREE</b> needs no key: the Zen zero-cost models (public bearer), <b>Nemotron 3.5 Lightning</b> via Pollinations (openai-fast) and the 3 LLM7 turbo models. <b>Local · Ollama</b> models stream from your own Ollama server with no quota.';
       body.appendChild(note);
-      providersWithModels().forEach(function (provider) {
-        var ids = modelsForProvider(provider);
-        var head = el('div', 'pick-group'); head.textContent = providerLabel(provider) + ' \u2014 ' + ids.length;
-        body.appendChild(head);
-        var list = el('div', 'pick-list');
-        ids.forEach(function (id) {
-          var m = MODELS[id];
-          var active = state.model === id;
-          var btn = el('button', 'pick' + (active ? ' active' : ''));
-          btn.type = 'button';
-          btn.setAttribute('data-model', id);
-          var main = el('div', 'pick-main');
-          var nm = el('div', 'pick-name'); nm.textContent = m.label;
-          var sb = el('div', 'pick-sub'); sb.textContent = modelSub(m);
-          main.appendChild(nm); main.appendChild(sb);
-          btn.appendChild(main);
-          if (m.free) { var tag = el('span', 'pick-tag'); tag.textContent = 'FREE'; btn.appendChild(tag); }
-          if (active) { var chk = el('span', 'pick-check'); chk.setAttribute('aria-label', 'Current'); chk.textContent = '\u2713'; btn.appendChild(chk); }
-          btn.addEventListener('click', function () { chooseModel(id); });
-          list.appendChild(btn);
+      var search = el('input', 'field');
+      search.type = 'search'; search.placeholder = 'Search models (id, name, provider)'; search.autocomplete = 'off'; search.spellcheck = false;
+      body.appendChild(search);
+      var bar = el('div', 'pick-filters');
+      [['all', 'All'], ['free', 'Free'], ['zen', 'Zen'], ['keyed', 'Vendor key'], ['local', 'Local']].forEach(function (p) {
+        var b = el('button', 'pick-filter' + (p[0] === 'all' ? ' active' : '')); b.type = 'button'; b.textContent = p[1]; b.setAttribute('data-pfilter', p[0]);
+        b.addEventListener('click', function () {
+          pickState.filter = p[0];
+          var all = bar.querySelectorAll('.pick-filter');
+          for (var i = 0; i < all.length; i++) all[i].classList.toggle('active', all[i].getAttribute('data-pfilter') === p[0]);
+          renderPickList(list, pickState);
         });
-        body.appendChild(list);
+        bar.appendChild(b);
       });
+      body.appendChild(bar);
+      var list = el('div', 'pick-results');
+      body.appendChild(list);
+      search.addEventListener('input', function () { pickState.q = String(search.value || '').trim().toLowerCase(); renderPickList(list, pickState); });
+      renderPickList(list, pickState);
     });
   }
 
@@ -5005,6 +6704,23 @@
     try { if (dom.engine) renderEngine(); } catch (e) {}
   }
 
+  function usageHtml() {
+    var st = usageStats();
+    if (!st.total) return '<div class="card-sub">No requests recorded yet.</div>';
+    var rows = '<div class="kv"><span>Requests</span><b>' + st.total + ' (' + st.ok + ' ok, ' + st.fail + ' failed, ' + st.fallback + ' fallback)</b></div>' +
+      '<div class="kv"><span>Average reply time</span><b>' + st.avgMs + ' ms</b></div>' +
+      '<div class="kv"><span>Characters received</span><b>' + fmtTokens(Math.round(st.chars / 4)) + ' est. tokens</b></div>';
+    var models = Object.keys(st.models).sort(function (a, b) { return (st.models[b].ok + st.models[b].fail) - (st.models[a].ok + st.models[a].fail); }).slice(0, 8);
+    var mrows = models.map(function (id) {
+      var m = st.models[id];
+      return '<div class="kv"><span>' + esc(MODELS[id] ? modelLabel(id) : id) + '</span><b>' + m.ok + ' ok / ' + m.fail + ' fail \u00b7 ' + m.ms + ' ms</b></div>';
+    }).join('');
+    var recent = st.recent.slice(0, 8).map(function (u) {
+      return '<div class="usage-row' + (u.ok ? '' : ' fail') + '"><span>' + (u.ok ? (u.fallback ? 'FB' : 'OK') : 'ERR') + '</span> ' + esc(MODELS[u.model] ? modelLabel(u.model) : u.model) + ' \u00b7 ' + u.ms + ' ms' + (u.err ? ' \u00b7 ' + esc(u.err) : '') + '</div>';
+    }).join('');
+    return rows + mrows + '<div class="usage-recent">' + recent + '</div>';
+  }
+
   function renderEngine() {
     if (!dom.engine) return;
     stopBridgePoll();
@@ -5046,14 +6762,17 @@
         '<div class="kv"><span>Network</span><b>' + (online ? 'online' : 'offline') + '</b></div>' +
         '<div class="kv"><span>Chat model</span><b>' + esc(modelLabel(state.model)) + '</b></div>' +
         '<div class="kv"><span>Model id</span><b>' + esc(curModel.id) + '</b></div>' +
-        '<div class="kv"><span>Models</span><b>' + allModelIds.length + ' real models (' + zenCount + ' OpenCode Zen, ' + freeCount + ' free, Custom)</b></div>' +
+        '<div class="kv"><span>Models</span><b>' + allModelIds.length + ' chat models (' + zenCount + ' OpenCode Zen, ' + freeCount + ' free) + live catalog</b></div>' +
         '<div class="kv"><span>Saved keys</span><b>' + esc(keySummary) + '</b></div>' +
         '<div class="kv"><span>Voice input</span><b>mic enabled</b></div>' +
         '<div class="kv"><span>Chats on phone</span><b>' + state.chats.length + '</b></div>' +
-        '<div class="kv"><span>Routing</span><b>exact id - vendor key, else Zen key, else key prompt</b></div>' +
-        '<div class="kv"><span>Free chat</span><b>Pollinations openai-fast (Nemotron 3.5 Lightning), 3 LLM7 turbo models, 9 Zen free models</b></div>' +
-        '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + '</b></div>' +
-        '<div class="kv"><span>Video</span><b>recorded here from canvas 10-30 min, kept on the phone</b></div>' +
+        '<div class="kv"><span>Routing</span><b>exact id \u2192 vendor key, else Zen key; visible fallback if enabled</b></div>' +
+        '<div class="kv"><span>HTTP path</span><b>' + esc(httpPathLabel()) + '</b></div>' +
+        '<div class="kv"><span>Keys vault</span><b>' + esc(vaultLabel()) + '</b></div>' +
+        '<div class="kv"><span>Live catalog</span><b>' + esc(catalogSummary()) + '</b></div>' +
+        '<div class="kv"><span>Free chat</span><b>Zen zero-cost models, Pollinations openai-fast (Nemotron 3.5 Lightning), 3 LLM7 turbo</b></div>' +
+        '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + ' + Zen image models in Media</b></div>' +
+        '<div class="kv"><span>Video</span><b>canvas studio 10-30 min + Zen video models in Media</b></div>' +
         '<div class="kv"><span>Theme</span><b>' + (s.theme === 'light' ? 'light' : 'dark (black)') + '</b></div>' +
       '</div>' +
       '<div class="card">' +
@@ -5156,6 +6875,49 @@
         '<select id="bridgeEvery" class="field">' + everyOpts + '</select>' +
         '<div class="row"><button id="rotateIpBtn" class="btn primary" type="button">Rotate IP now</button></div>' +
         '<div class="row"><button id="openBridgeBtn" class="btn" type="button">Laptop bridge links</button></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Live catalog - OpenCode Zen models</div>' +
+        '<div class="card-sub">Pulls GET opencode.ai/zen/v1/models (145 real models incl. image, video, speech, transcription, embedding and decision models) and merges it over the bundled list. The snapshot is cached on the phone. New chat ids route through the Zen gateway on the exact surface the catalog names (chat-completions, messages, responses, generate-content).</div>' +
+        '<div class="card-status' + (Object.keys(ZEN_CATALOG).length ? ' ok' : '') + '" id="catalogStatus">' + esc(catalogSummary()) + (state.settings.catalogAt ? ' \u00b7 cached ' + esc(relTime(state.settings.catalogAt)) : '') + '</div>' +
+        '<div class="row"><button id="refreshCatalogBtn" class="btn primary" type="button">Refresh catalog now</button></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Local unlimited - Ollama</div>' +
+        '<div class="card-sub">Point at any Ollama server on your Wi-Fi or hotspot (e.g. http://192.168.1.20:11434) or an on-device Ollama build. Tap Save to list its models; they appear in the model picker under "Local \u00b7 Ollama" and stream NDJSON replies with no quota and no cloud key.</div>' +
+        '<label class="field-label" for="setOllamaBase">Ollama base URL</label>' +
+        '<input id="setOllamaBase" class="field" type="url" placeholder="http://192.168.1.20:11434" autocomplete="off" spellcheck="false" value="' + esc(s.ollamaBase || '') + '">' +
+        '<div class="row"><button id="saveOllamaBtn" class="btn primary" type="button">Save and list models</button><button id="clearOllamaBtn" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + ((s.ollamaModels || []).length ? ' ok' : '') + '" id="ollamaStatus">' + ((s.ollamaModels || []).length ? (s.ollamaModels.length + ' local models: ' + esc(s.ollamaModels.slice(0, 6).join(', '))) : 'Not connected.') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Fallback - visible provider switch</div>' +
+        '<div class="card-sub">When the picked model fails on a missing key, quota, rate limit, 5xx or transport error, the app tries the chain below in order and the reply bubble says exactly which model answered and why the picked one failed. The picker never changes and a fallback is never silent. Turn it off to always see the raw error.</div>' +
+        '<label class="row" style="gap:8px;align-items:center;margin-bottom:8px"><input id="fallbackEnabled" type="checkbox"' + (s.fallbackEnabled !== false ? ' checked' : '') + '><span>Enable fallback chain</span></label>' +
+        '<label class="field-label" for="setFallbackChain">Chain (comma separated ids; "local" = first Ollama model)</label>' +
+        '<input id="setFallbackChain" class="field" type="text" autocomplete="off" spellcheck="false" value="' + esc((s.fallbackChain || DEFAULT_FALLBACK_CHAIN).join(', ')) + '">' +
+        '<div class="row"><button id="saveFallbackBtn" class="btn primary" type="button">Save fallback</button></div>' +
+        '<div class="card-status">Default: GPT-6.3 Astra \u2192 Claude Sonnet 5.6 \u2192 Gemini 3.8 Flash \u2192 DeepSeek V4.1 Flash \u2192 Nemotron 3.5 Lightning free \u2192 Pollinations openai-fast \u2192 local Ollama.</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Model health - real tests</div>' +
+        '<div class="card-sub">Each test sends one tiny real request to the model on its own route and records the reply or the exact error. Tests run one at a time; free pings may spend free quota.</div>' +
+        '<div class="row"><button id="testPickedBtn" class="btn primary" type="button">Test picked model</button><button id="testChainBtn" class="btn" type="button">Test fallback chain</button><button id="testAllBtn" class="btn" type="button">Test free + configured</button></div>' +
+        '<div id="healthResults" class="health-box"></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Usage</div>' +
+        '<div class="card-sub">Local ledger of requests this app sent (model, ok/fail, time, chars). Stored on the phone only - nothing is sent anywhere.</div>' +
+        '<div id="usageBox">' + usageHtml() + '</div>' +
+        '<div class="row"><button id="clearUsageBtn" class="btn" type="button">Clear usage</button></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-title">Account &amp; app lock</div>' +
+        '<div class="card-sub">No account server - everything stays on this phone. Contact: <a class="link" href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a>. Keys are stored in the ' + esc(vaultLabel()) + '. Add a 4-8 digit PIN to require it when the app opens.</div>' +
+        '<label class="field-label" for="setPin">PIN ' + (s.pinHash ? '(saved - enter a new one to change)' : '(not set)') + '</label>' +
+        '<input id="setPin" class="field" type="password" inputmode="numeric" placeholder="4-8 digits" autocomplete="off" value="">' +
+        '<div class="row"><button id="savePinBtn" class="btn primary" type="button">Save PIN</button><button id="clearPinBtn" class="btn" type="button">Remove PIN</button></div>' +
+        '<div class="card-status' + (s.pinHash ? ' ok' : '') + '" id="pinStatus">' + (s.pinHash ? 'PIN lock is on - it is asked when the app opens.' : 'No PIN set.') + '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Data on this phone</div>' +
@@ -5342,6 +7104,94 @@
       renderEngine();
       toast('All chats cleared');
     });
+    // ---- v2.9 cards: catalog, Ollama, fallback, health, usage, PIN
+    var catBtn = $('refreshCatalogBtn');
+    if (catBtn) catBtn.addEventListener('click', function () {
+      var btn = catBtn;
+      btn.disabled = true; btn.textContent = 'Refreshing\u2026';
+      var st = $('catalogStatus');
+      refreshCatalog().then(function (r) {
+        renderEngine();
+        toast('Catalog refreshed: ' + r.count + ' models, ' + r.added + ' new chat ids');
+      }).catch(function (e) {
+        btn.disabled = false; btn.textContent = 'Refresh catalog now';
+        if (st) st.textContent = 'Refresh failed: ' + shortErr(e);
+        toast('Catalog refresh failed: ' + shortErr(e));
+      });
+    });
+    var saveOllama = $('saveOllamaBtn');
+    if (saveOllama) saveOllama.addEventListener('click', function () {
+      var raw = String($('setOllamaBase').value || '').trim();
+      if (raw && !/^https?:\/\//i.test(raw)) raw = 'http://' + raw;
+      state.settings.ollamaBase = raw.replace(/\/+$/, '');
+      saveState();
+      var ost = $('ollamaStatus');
+      if (!state.settings.ollamaBase) { if (ost) ost.textContent = 'Enter an Ollama URL first.'; return; }
+      if (ost) ost.textContent = 'Contacting ' + state.settings.ollamaBase + ' \u2026';
+      refreshOllama().then(function (names) {
+        renderEngine();
+        toast(names.length ? ('Ollama: ' + names.length + ' local models added to the picker') : 'Ollama is reachable but has no models pulled');
+      }).catch(function (e) {
+        var st2 = $('ollamaStatus');
+        if (st2) st2.textContent = 'Ollama not reachable: ' + shortErr(e);
+        toast('Ollama failed: ' + shortErr(e));
+      });
+    });
+    var clearOllama = $('clearOllamaBtn');
+    if (clearOllama) clearOllama.addEventListener('click', function () {
+      state.settings.ollamaBase = '';
+      state.settings.ollamaModels = [];
+      Object.keys(MODELS).forEach(function (id) { if (MODELS[id] && MODELS[id].kind === 'ollama') delete MODELS[id]; });
+      saveState();
+      renderEngine();
+      toast('Local Ollama removed');
+    });
+    var fbChk = $('fallbackEnabled');
+    if (fbChk) fbChk.addEventListener('change', function () {
+      state.settings.fallbackEnabled = !!fbChk.checked;
+      saveState();
+      toast(fbChk.checked ? 'Fallback on - switches are announced in the bubble' : 'Fallback off - raw errors only');
+    });
+    var saveFb = $('saveFallbackBtn');
+    if (saveFb) saveFb.addEventListener('click', function () {
+      var parts = String($('setFallbackChain').value || '').split(/[,\n]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+      state.settings.fallbackChain = parts;
+      saveState();
+      renderEngine();
+      toast(parts.length ? ('Fallback chain saved (' + parts.length + ' entries)') : 'Fallback chain cleared - default chain applies');
+    });
+    var tp = $('testPickedBtn');
+    if (tp) tp.addEventListener('click', function () { runHealthScope('picked').then(function () { renderEngine(); }); });
+    var tc = $('testChainBtn');
+    if (tc) tc.addEventListener('click', function () { runHealthScope('chain').then(function () { renderEngine(); }); });
+    var ta = $('testAllBtn');
+    if (ta) ta.addEventListener('click', function () { runHealthScope('configured').then(function () { renderEngine(); }); });
+    var cu = $('clearUsageBtn');
+    if (cu) cu.addEventListener('click', function () {
+      state.usage = [];
+      saveState();
+      renderEngine();
+      toast('Usage cleared');
+    });
+    var sp = $('savePinBtn');
+    if (sp) sp.addEventListener('click', function () {
+      var inp = $('setPin');
+      var val = String((inp && inp.value) || '').trim();
+      try {
+        setPinLock(val);
+        renderEngine();
+        toast('PIN lock saved');
+      } catch (e) {
+        var ps = $('pinStatus');
+        if (ps) ps.textContent = shortErr(e);
+      }
+    });
+    var cp = $('clearPinBtn');
+    if (cp) cp.addEventListener('click', function () {
+      clearPinLock();
+      renderEngine();
+      toast('PIN lock removed');
+    });
     if (bridgeConfigured()) {
       refreshBridgeStatus();
       bridgePollTimer = setInterval(refreshBridgeStatus, 6000);
@@ -5441,7 +7291,7 @@
 
     try {
       await ensureMessageVision(userMsg);
-      await streamReply(chat, assistant, { wantImage: wantImage, wantVideo: wantVideo });
+      await runWithFallback(chat, assistant, { wantImage: wantImage, wantVideo: wantVideo });
       if (wantImage && !hasImageArtifact(assistant.text) && !hasVisualAttachment(userMsg)) {
         var prompt = extractImagePrompt(text);
         assistant.text = (assistant.text || '').trim();
@@ -5796,6 +7646,7 @@
     for (var i = 0; i < ids.length; i++) dom[ids[i]] = document.getElementById(ids[i]);
     dom.viewChats = document.getElementById('view-chats');
     dom.viewChat = document.getElementById('view-chat');
+    dom.viewMedia = document.getElementById('view-media');
     dom.viewEngine = document.getElementById('view-engine');
     dom.modelChip = document.getElementById('modelChip');
     dom.modelChipText = document.getElementById('modelChipText');
@@ -5863,6 +7714,12 @@
     dom.netPill.addEventListener('click', function () { switchTab('engine'); });
     var themeBtn = document.getElementById('themeBtn');
     if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
+    var lockBtn = document.getElementById('lockUnlockBtn');
+    if (lockBtn) lockBtn.addEventListener('click', unlockWithPin);
+    var lockPin = document.getElementById('lockPin');
+    if (lockPin) lockPin.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); unlockWithPin(); }
+    });
     var tabs = dom.tabbar.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
       (function (tab) { tab.addEventListener('click', function () { switchTab(tab.getAttribute('data-tab')); }); })(tabs[i]);
@@ -5885,12 +7742,28 @@
   function boot() {
     if (!document.getElementById('messages')) return;
     cacheDom();
+    // Catalog cache first: saved state may point at a catalog-only chat model that only exists
+    // in MODELS after the cached Zen catalog is merged.
+    loadCatalogCache();
     state = loadState();
+    if (Object.keys(ZEN_CATALOG).length && !state.settings.catalogAt) state.settings.catalogAt = Date.now();
     applyTheme();
     wireUi();
     renderNet();
     showView('chats');
     renderChatList();
+    if (state.settings.pinHash) showLockScreen();
+    bootBackgroundSync();
+  }
+
+  // v2.9: pull the live Zen catalog in the background after first paint; the cached snapshot was
+  // already applied in loadCatalogCache(), so the picker and Media screen work before this returns.
+  async function bootBackgroundSync() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      var r = await refreshCatalog();
+      if (r && r.added) { try { renderModelChip(); } catch (e) {} }
+    } catch (e) {}
   }
 
   if (typeof document !== 'undefined' && document.addEventListener) {
@@ -5959,6 +7832,24 @@
       saveRecording: saveRecording, recordingBlob: recordingBlob, savedRecordingRef: savedRecordingRef,
       bridgeBase: bridgeBase, bridgeConfigured: bridgeConfigured, bridgeFetch: bridgeFetch,
       getRecordings: function () { return recordings; }, getImageBlobs: function () { return imageBlobs; }, getImageJobs: function () { return imageJobs; },
+      // v2.9: live catalog, Zen gateway, Ollama, fallback, media generation, usage, vault, PIN
+      ZEN_MODELS_ENDPOINT: ZEN_MODELS_ENDPOINT, ZEN_BASE: ZEN_BASE, CATALOG_KEY: CATALOG_KEY, CONTACT_EMAIL: CONTACT_EMAIL, SECRET_KEYS: SECRET_KEYS,
+      DEFAULT_FALLBACK_CHAIN: DEFAULT_FALLBACK_CHAIN, USAGE_MAX: USAGE_MAX, MEDIA_MAX: MEDIA_MAX, POLLINATIONS_IMAGE: POLLINATIONS_IMAGE,
+      catalogKindOf: catalogKindOf, catalogApiOf: catalogApiOf, catalogProvider: catalogProvider, catalogIsFree: catalogIsFree, catalogPriceText: catalogPriceText,
+      catalogMediaEntry: catalogMediaEntry, applyCatalog: applyCatalog, loadCatalogCache: loadCatalogCache, saveCatalogCache: saveCatalogCache,
+      refreshCatalog: refreshCatalog, catalogSummary: catalogSummary, mediaModels: mediaModels, mediaEntry: mediaEntry,
+      toResponsesInput: toResponsesInput, responsesTextOf: responsesTextOf, responsesDeltaOf: responsesDeltaOf, consumeResponsesStream: consumeResponsesStream,
+      callZenGateway: callZenGateway, ollamaBaseFrom: ollamaBaseFrom, refreshOllama: refreshOllama, consumeOllamaStream: consumeOllamaStream, callOllama: callOllama,
+      logUsage: logUsage, usageStats: usageStats, isFallbackEligible: isFallbackEligible, fallbackCandidates: fallbackCandidates, runWithFallback: runWithFallback,
+      vaultAvailable: vaultAvailable, vaultLoadSecrets: vaultLoadSecrets, vaultSealState: vaultSealState, httpPathLabel: httpPathLabel,
+      nativeBinAvailable: nativeBinAvailable, apiFetchBinary: apiFetchBinary, readBinError: readBinError, extractImageFromResponse: extractImageFromResponse,
+      generateImageMedia: generateImageMedia, generateSpeechMedia: generateSpeechMedia, transcribeAudioMedia: transcribeAudioMedia,
+      buildMultipart: buildMultipart, pcmToWav: pcmToWav, videoB64Of: videoB64Of, videoUrlOf: videoUrlOf, videoJobId: videoJobId,
+      videoStatusOf: videoStatusOf, videoSubmitSpec: videoSubmitSpec, videoPollUrls: videoPollUrls, generateVideoMedia: generateVideoMedia,
+      probeModel: probeModel, healthScopeIds: healthScopeIds, usageHtml: usageHtml, modelMatchesFilter: modelMatchesFilter,
+      pinHashOf: pinHashOf, setPinLock: setPinLock, clearPinLock: clearPinLock, checkPin: checkPin,
+      getCatalog: function () { return { raw: ZEN_CATALOG, meta: CATALOG_META, media: CATALOG_MEDIA, added: CATALOG_CHAT_ADDED }; },
+      resetCatalogTest: function () { applyCatalog([]); },
       resetV26Test: function () {
         recordings.clear(); imageSeeds.clear(); imageJobs.clear();
         imageBlobs.forEach(function (v) { try { if (v && v.objUrl) URL.revokeObjectURL(v.objUrl); } catch (e) {} });
