@@ -1,7 +1,7 @@
 {
   "name": "OpenCode Infinite",
   "short_name": "OpenCode",
-  "description": "OpenCode Infinite standalone phone app - 500 MB attachments, audible video/audio, all 31 models unlimited.",
+  "description": "OpenCode Infinite standalone phone app - 97 real models (OpenAI, Anthropic, Google, xAI, DeepSeek, OpenCode Zen + free), exact model routing, 500 MB attachments, 10-30 min video recording.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
