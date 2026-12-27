@@ -4373,7 +4373,9 @@
     try {
       var res = await bridgeFetch('/api/state', { timeout: 9000 });
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      var st = await res.json();
+      var env = await res.json();
+      // /api/state answers { ok, state: {...} } - the flat fields (ip, mode, rotations, autoRotate*) sit under .state.
+      var st = (env && env.state) ? env.state : (env || {});
       window.__ociBridgeState = st;
       var bits = [];
       if (st.ip) bits.push('exit IP ' + st.ip + (st.loc ? ' (' + st.loc + ')' : ''));
