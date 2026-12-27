@@ -1,4 +1,17 @@
 // OpenCode Infinite - standalone on-phone client (runs inside the Android WebView from bundled assets).
+// v2.6: fixes on top of v2.5 (v2.3 old bridge look + old catalog, camera/gallery/file attachments):
+//  - camera results: Java probes EXTRA_OUTPUT for real bytes, falls back to data.getData()/thumbnail,
+//    and grants the output uri through ClipData so OEM cameras can actually write.
+//  - generated images: fetched as bytes (402 FREE_LIMIT + Retry-After parsed, countdown, auto/manual
+//    retry), shown from a blob, stored on the phone (attachDir / IndexedDB) so they survive re-render
+//    and restart, and Download only saves real image bytes (never the 402 JSON URL).
+//  - canvas recordings: persisted as real files (OciNative.recordStart/Chunk/End -> attachDir, or
+//    IndexedDB in a browser) and referenced from msg.meta.recordings so they stay visible and
+//    downloadable after re-render/restart.
+//  - optional bridge server: image fetches go through the bridge's WARP exit, which rotates IP on
+//    the Pollinations free limit; Engine has manual "Rotate IP now", bridge pair/URL, and an
+//    automatic scheduled rotation interval.
+//  - Pollinations keyless free tier = 1 image / 45 s per network IP; an optional API key can be saved.
 // v2.5: v2.3 old bridge look + old catalog, with ATTACHMENTS: camera photo + camera video,
 // gallery photos/videos, and any document (PDF, Word, Excel, PowerPoint, text, code, RTF, epub,
 // audio, any file) up to 500 MB per file. Native Android picker/camera (OciNative.pickFiles/openCamera)
@@ -20,12 +33,15 @@
   var LLM7_VISION_MODELS = ['gemma4:31b', 'minimax-m3'];
   var LLM7_CHAR_LIMIT = 40000;
   var IMAGE_ENDPOINT = 'https://image.pollinations.ai/prompt/';
+  var IMAGE_GEN_ENDPOINT = 'https://gen.pollinations.ai/image/';
+  var IMAGE_LIMIT_SECONDS = 45; // Pollinations keyless free tier: 1 image / 45 s per network IP (HTTP 402 FREE_LIMIT)
+  var IMAGE_MAX_AUTO_RETRIES = 3;
   var ANTHROPIC_ENDPOINT = 'https://api.anthropic.com/v1/messages';
   var ZEN_ENDPOINT = 'https://opencode.ai/zen/v1/chat/completions';
   var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   var FREE_CHAR_LIMIT = 14500;
   var ZEN_CHAR_LIMIT = 60000;
-  var APP_VERSION = '2.5';
+  var APP_VERSION = '2.6';
   var ATTACH_HOST = 'oci-attach.local';
   var ATTACH_URL_BASE = 'https://' + ATTACH_HOST + '/a/';
   var MAX_ATTACH_BYTES = 500 * 1024 * 1024;   // 500 MB per file, hard cap (native enforces the same)
@@ -233,8 +249,41 @@
       chats: [],
       activeChatId: null,
       model: 'gpt-free',
-      settings: { anthropicKey: '', deepseekKey: '', customBase: '', customKey: '', customModel: '', freeModel: 'openai-fast', videoSeconds: 6 }
+      settings: {
+        anthropicKey: '', deepseekKey: '', customBase: '', customKey: '', customModel: '', freeModel: 'openai-fast', videoSeconds: 6,
+        pollinationsKey: '', bridgeBase: '', bridgeCode: ''
+      }
     };
+  }
+  // Keeps everything in msg.meta but validates the native file refs (generated images + canvas
+  // recordings) so a corrupted entry can never point the app at a bogus attachDir id.
+  function sanitizeMeta(meta) {
+    if (!meta || typeof meta !== 'object') return undefined;
+    var out = {};
+    for (var k in meta) { if (Object.prototype.hasOwnProperty.call(meta, k)) out[k] = meta[k]; }
+    ['images', 'recordings'].forEach(function (group) {
+      var g = out[group];
+      if (!g || typeof g !== 'object') { delete out[group]; return; }
+      var clean = {};
+      Object.keys(g).forEach(function (key) {
+        var r = g[key];
+        if (!r || typeof r !== 'object') return;
+        var rawId = String(r.id || '').trim();
+        if (!/^[a-z0-9]{2,64}$/.test(rawId)) return;
+        var id = rawId;
+        var fallbackName = group === 'images' ? 'image.jpg' : 'video.webm';
+        clean[key] = {
+          id: id,
+          name: safeName(r.name || fallbackName),
+          mime: String(r.mime || (group === 'images' ? 'image/jpeg' : 'video/webm')).slice(0, 80),
+          ext: String(r.ext || '').replace(/[^a-z0-9]/g, '').slice(0, 8),
+          size: Math.max(0, Number(r.size) || 0),
+          native: r.native !== false
+        };
+      });
+      if (Object.keys(clean).length) out[group] = clean; else delete out[group];
+    });
+    return out;
   }
   function normalizeState(raw) {
     var d = defaultState();
@@ -245,9 +294,11 @@
     var rawModel = raw.model === 'chatgpt-free' ? 'gpt-free' : raw.model;
     if (rawModel && MODELS[rawModel]) s.model = rawModel;
     if (raw.settings && typeof raw.settings === 'object') {
-      ['anthropicKey', 'deepseekKey', 'customBase', 'customKey', 'customModel', 'freeModel'].forEach(function (k) {
+      ['anthropicKey', 'deepseekKey', 'customBase', 'customKey', 'customModel', 'freeModel', 'pollinationsKey', 'bridgeBase', 'bridgeCode'].forEach(function (k) {
         if (typeof raw.settings[k] === 'string') s.settings[k] = raw.settings[k];
       });
+      s.settings.bridgeBase = String(s.settings.bridgeBase || '').trim();
+      s.settings.bridgeCode = String(s.settings.bridgeCode || '').trim();
       if (raw.settings.videoSeconds != null) s.settings.videoSeconds = clamp(raw.settings.videoSeconds, 2, 30);
     }
     s.chats = s.chats.map(function (c) {
@@ -269,7 +320,7 @@
           };
           if (m.error) msg.error = String(m.error);
           if (m.routeNote) msg.routeNote = String(m.routeNote);
-          if (m.meta && typeof m.meta === 'object') msg.meta = m.meta;
+          if (m.meta && typeof m.meta === 'object') msg.meta = sanitizeMeta(m.meta);
           if (m.role === 'user' && Array.isArray(m.attachments)) {
             var savedAtts = m.attachments.map(normalizeAttachment).filter(Boolean).slice(0, MAX_ATTACH_FILES);
             if (savedAtts.length) msg.attachments = savedAtts;
@@ -1533,6 +1584,103 @@
     document.body.appendChild(a); a.click(); a.remove();
   }
 
+  // ---- v2.6 persisted blob store: JS output (canvas videos, generated images) ----
+  // APK: OciNative.recordStart/recordChunk/recordEnd stream the bytes into app-private
+  // attachDir as <id>.part -> <id>.bin (served at ATTACH_URL_BASE + id, saved to Downloads with
+  // OciNative.saveAttachment). Browser PWA: IndexedDB fallback (oci_blobs).
+  function idbOpen() {
+    return new Promise(function (resolve, reject) {
+      try {
+        if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+        var req = indexedDB.open('oci_blobs', 1);
+        req.onupgradeneeded = function () { try { if (!req.result.objectStoreNames.contains('blobs')) req.result.createObjectStore('blobs'); } catch (e) {} };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error || new Error('idb open failed')); };
+      } catch (e) { reject(e); }
+    });
+  }
+  function idbPut(key, blob) {
+    return idbOpen().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        try {
+          var tx = db.transaction('blobs', 'readwrite');
+          tx.objectStore('blobs').put(blob, key);
+          tx.oncomplete = function () { try { db.close(); } catch (e) {} resolve(true); };
+          tx.onerror = function () { try { db.close(); } catch (e) {} reject(tx.error || new Error('idb put failed')); };
+        } catch (e) { try { db.close(); } catch (e2) {} reject(e); }
+      });
+    });
+  }
+  function idbGet(key) {
+    return idbOpen().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('blobs', 'readonly');
+          var rq = tx.objectStore('blobs').get(key);
+          rq.onsuccess = function () { try { db.close(); } catch (e) {} resolve(rq.result || null); };
+          rq.onerror = function () { try { db.close(); } catch (e) {} resolve(null); };
+        } catch (e) { try { db.close(); } catch (e2) {} resolve(null); }
+      });
+    }).catch(function () { return null; });
+  }
+  function idbDel(key) {
+    return idbOpen().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('blobs', 'readwrite');
+          tx.objectStore('blobs').delete(key);
+          tx.oncomplete = function () { try { db.close(); } catch (e) {} resolve(true); };
+          tx.onerror = function () { try { db.close(); } catch (e) {} resolve(false); };
+        } catch (e) { try { db.close(); } catch (e2) {} resolve(false); }
+      });
+    }).catch(function () { return false; });
+  }
+  async function nativeStoreBlob(name, mime, kind, blob) {
+    var n = native();
+    if (!n || typeof n.recordStart !== 'function') return null;
+    try {
+      var id = n.recordStart(safeName(name), mime || blob.type || 'application/octet-stream', kind || 'file');
+      if (!id) return null;
+      var buf = new Uint8Array(await blob.arrayBuffer());
+      var CHUNK = 192 * 1024;
+      for (var off = 0; off < buf.length; off += CHUNK) {
+        var sub = buf.subarray(off, Math.min(buf.length, off + CHUNK));
+        var bin = '';
+        for (var i = 0; i < sub.length; i += 0x8000) {
+          bin += String.fromCharCode.apply(null, sub.subarray(i, Math.min(sub.length, i + 0x8000)));
+        }
+        if (!n.recordChunk(id, btoa(bin))) { try { n.recordEnd(id); } catch (e) {} return null; }
+      }
+      var raw = n.recordEnd(id);
+      if (!raw) return null;
+      var ref = JSON.parse(raw);
+      return (ref && ref.id) ? ref : null;
+    } catch (e) { return null; }
+  }
+
+  // ---- v2.6 optional bridge client (image proxy + WARP IP rotation) ----
+  function bridgeBase() {
+    var b = String((state.settings && state.settings.bridgeBase) || '').trim().replace(/\/+$/, '');
+    if (!b) return '';
+    if (!/^https?:\/\//i.test(b)) b = 'https://' + b;
+    return b;
+  }
+  function bridgeConfigured() {
+    return !!(bridgeBase() && String((state.settings && state.settings.bridgeCode) || '').trim());
+  }
+  async function bridgeFetch(path, opts) {
+    opts = opts || {};
+    var base = bridgeBase();
+    if (!base) throw new Error('bridge not configured');
+    var headers = Object.assign({}, opts.headers || {}, { 'x-pair': String(state.settings.bridgeCode || '').trim() });
+    return await fetchTimed(base + path, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: opts.body,
+      cache: 'no-store'
+    }, null, opts.timeout || 30000);
+  }
+
   function copyText(t) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(t).then(function () { toast('Copied'); }, function () { copyFallback(t); });
@@ -1558,8 +1706,11 @@
   var rafPending = null;
   var busy = false;
   var abortCtl = null;
-  var recordings = new Map();     // msgId:key -> { url, mime, ext, name }
+  var recordings = new Map();     // msgId:key -> { url, mime, ext, name, nativeId? }
   var imageSeeds = new Map();     // msgId:key -> seed override (regenerate)
+  var imageBlobs = new Map();     // image URL -> { blob, objUrl, name, mime } (runtime cache, LRU-ish)
+  var imageJobs = new Map();      // image URL -> in-flight Promise (dedupes concurrent renders)
+  var IMAGE_CACHE_MAX = 40;
   var overlayDownload = null;
   var deleteConfirmAt = 0;
   var clearConfirmAt = 0;
@@ -1567,6 +1718,7 @@
   var pendingAttachments = [];   // staged in the composer tray (not yet sent); entries carry state/text/meta/thumb
   var attachBatch = null;        // { total, current:{name,loaded,total,index,count}, errors:[] } while native copies picks
   var visionCache = new Map();   // att.id -> { url: data:image/jpeg;base64,..., mime } (runtime only, never persisted)
+  var bridgePollTimer = 0;       // Engine card: /api/state poll while a bridge is configured
   var VISION_CACHE_MAX = 10;     // keep memory bounded: only recent images can still be re-sent
   function rememberVision(id, v) {
     if (!id || !v || !v.url) return;
@@ -3238,59 +3390,168 @@
     return buildImageUrl(art.prompt || 'image', art.width || 1024, art.height || 1024, imageSeedFor(art, msg, key));
   }
 
-  function makeImageCard(art, msg, key) {
-    var card = el('div', 'artifact-card art-image-card');
-    card.dataset.artKey = key;
-    var head = el('div', 'art-head');
-    var kind = art.type === 'svg' ? '🖼 Image (SVG)' : '🖼 Image';
-    head.innerHTML = '<span class="art-kind">' + kind + '</span><span class="art-name">' + esc(truncate(art.prompt || art.title || art.url || 'image', 110)) + '</span>';
-    card.appendChild(head);
-    var url = art.type === 'svg' ? ('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(art.svg)) : (art.type === 'image-url' ? art.url : imageUrlFor(art, msg, key));
-    var media = el('div', 'art-media loading');
-    var img = document.createElement('img');
-    img.className = 'art-image';
-    img.alt = art.prompt || art.title || 'generated image';
-    img.loading = 'lazy';
-    img.src = url;
-    var err = el('div', 'art-error hidden');
-    err.textContent = 'The image could not load. Check the connection and tap Regenerate.';
-    img.addEventListener('load', function () { media.classList.remove('loading'); media.classList.remove('failed'); err.classList.add('hidden'); });
-    img.addEventListener('error', function () { media.classList.remove('loading'); media.classList.add('failed'); err.classList.remove('hidden'); });
-    media.appendChild(img); media.appendChild(err);
-    card.appendChild(media);
-    var actions = el('div', 'art-actions');
-    var dlName = art.type === 'svg' ? safeName(art.title || 'image.svg') : ('image-' + shortHash(art.prompt || art.url || 'image') + '.jpg');
-    var dlMime = art.type === 'svg' ? 'image/svg+xml' : 'image/jpeg';
-    var getUrl = function () { return img.src; };
-    actions.appendChild(button('Open', function () {
-      var ov = document.createElement('img');
-      ov.src = getUrl(); ov.alt = img.alt;
-      openOverlay(art.prompt || art.title || 'Image', ov, function () { downloadImage(art, getUrl(), msg, key, dlName, dlMime); });
-    }));
-    actions.appendChild(button('Download', function () { downloadImage(art, getUrl(), msg, key, dlName, dlMime); }));
-    if (art.type === 'image') {
-      actions.appendChild(button('Regenerate', function () {
-        imageSeeds.set(msg.id + ':' + key, 1 + Math.floor(Math.random() * 999999999));
-        media.classList.add('loading'); media.classList.remove('failed'); err.classList.add('hidden');
-        img.src = imageUrlFor(art, msg, key);
-      }));
-    }
-    card.appendChild(actions);
-    return card;
+  // ------------------------------------------------------------------ generated images (v2.6)
+  // Pollinations keyless free tier: 1 image / 45 s per network IP. HTTP 402 + FREE_LIMIT +
+  // Retry-After is handled here: countdown + auto/manual retry. Bytes are cached, shown from a
+  // blob, stored on the phone (attachDir via OciNative.record* or IndexedDB), and Download only
+  // ever saves real image bytes - never the 402 JSON that DownloadManager used to save as .jpg.
+  function isPollinationsUrl(u) { return /(^|\.)pollinations\.ai/i.test(String(u || '')); }
+  function parseRetryAfterSeconds(res, obj) {
+    var h = '';
+    try { h = (res && res.headers && res.headers.get) ? (res.headers.get('retry-after') || '') : ''; } catch (e) {}
+    var n = parseInt(String(h).trim(), 10);
+    if (isFinite(n) && n > 0) return n;
+    var msg = '';
+    if (obj && obj.error) msg = typeof obj.error === 'string' ? obj.error : (obj.error.message || '');
+    else if (obj && obj.message) msg = obj.message;
+    var m = /retry after\s+(\d+)\s*s/i.exec(String(msg));
+    if (m) return parseInt(m[1], 10);
+    return IMAGE_LIMIT_SECONDS;
   }
-
-  async function downloadImage(art, url, msg, key, name, mime) {
+  function imageExtForMime(mime) {
+    var m = String(mime || '').toLowerCase();
+    if (m.indexOf('png') >= 0) return 'png';
+    if (m.indexOf('webp') >= 0) return 'webp';
+    if (m.indexOf('gif') >= 0) return 'gif';
+    if (m.indexOf('svg') >= 0) return 'svg';
+    return 'jpg';
+  }
+  function imageNameFor(req, mime) {
+    return safeName('image-' + shortHash((req.prompt || 'image') + '|' + req.url) + '.' + imageExtForMime(mime));
+  }
+  function applyImageBlobInfo(st, blob) {
+    st.mime = String(blob.type || 'image/jpeg').split(';')[0] || 'image/jpeg';
+    st.name = imageNameFor(st.req, st.mime);
+  }
+  function pollinationsRequestForUrl(u) {
+    var out = { url: u, remote: false, generated: false, prompt: '', width: 1024, height: 1024, seed: 0, model: 'flux' };
     try {
-      if (art.type === 'svg') {
-        var ok = await saveBlob(name, mime, new Blob([art.svg], { type: 'image/svg+xml;charset=utf-8' }));
-        if (ok) toast('Saved ' + name);
-        return;
+      var parsed = new URL(u);
+      var m = /^\/prompt\/(.+)$/.exec(parsed.pathname || '');
+      if (m) {
+        try { out.prompt = decodeURIComponent(m[1].replace(/\+/g, ' ')); } catch (e) { out.prompt = m[1]; }
       }
-      var res = await fetch(url, { cache: 'no-store' });
+      out.width = parseInt(parsed.searchParams.get('width') || '1024', 10) || 1024;
+      out.height = parseInt(parsed.searchParams.get('height') || '1024', 10) || 1024;
+      out.seed = parseInt(parsed.searchParams.get('seed') || '0', 10) || 0;
+      out.model = parsed.searchParams.get('model') || 'flux';
+    } catch (e) {}
+    out.generated = !!out.prompt;
+    return out;
+  }
+  function imageRequestFor(art, msg, key) {
+    if (art.type === 'image-url') {
+      if (isPollinationsUrl(art.url)) return pollinationsRequestForUrl(art.url);
+      return null; // non-Pollinations remote image keeps the plain <img src> path
+    }
+    var prompt = String(art.prompt || 'image');
+    var w = Number(art.width) || 1024, h = Number(art.height) || 1024;
+    var seed = imageSeedFor(art, msg, key);
+    var legacy = buildImageUrl(prompt, w, h, seed);
+    var pk = String((state.settings && state.settings.pollinationsKey) || '').trim();
+    if (pk) {
+      return {
+        url: IMAGE_GEN_ENDPOINT + encodeURIComponent(prompt) + '?width=' + w + '&height=' + h + '&model=flux&seed=' + seed + '&nologo=true',
+        fallbackUrl: legacy,
+        headers: { 'Authorization': 'Bearer ' + pk },
+        prompt: prompt, width: w, height: h, seed: seed, model: 'flux', generated: true, remote: false
+      };
+    }
+    return { url: legacy, prompt: prompt, width: w, height: h, seed: seed, model: 'flux', generated: true, remote: false };
+  }
+  async function fetchImageDirect(req) {
+    var res;
+    try {
+      res = await fetchTimed(req.url, { method: 'GET', headers: req.headers || {}, cache: 'no-store' }, null, 180000);
+    } catch (e) {
+      return { ok: false, network: true, message: shortErr(e), via: 'direct' };
+    }
+    var ct = '';
+    try { ct = (res.headers && res.headers.get) ? String(res.headers.get('content-type') || '') : ''; } catch (e) {}
+    if (res.ok && /^image\//i.test(ct)) {
+      try { return { ok: true, blob: await res.blob(), via: 'direct' }; }
+      catch (e) { return { ok: false, message: shortErr(e), via: 'direct' }; }
+    }
+    var text = '';
+    try { text = await res.text(); } catch (e) {}
+    var obj = null;
+    try { obj = JSON.parse(text); } catch (e) {}
+    var code = (obj && obj.error && typeof obj.error === 'object') ? String(obj.error.code || '') : '';
+    if (res.status === 402 || res.status === 429 || code === 'FREE_LIMIT' || (obj && obj.free_limit)) {
+      var msg = (obj && obj.error && (obj.error.message || (typeof obj.error === 'string' ? obj.error : ''))) || ('HTTP ' + res.status);
+      return { ok: false, limit: true, retryAfter: parseRetryAfterSeconds(res, obj), message: String(msg), via: 'direct' };
+    }
+    return { ok: false, message: 'HTTP ' + res.status + (ct ? ' (' + ct.split(';')[0] + ')' : ''), status: res.status, via: 'direct' };
+  }
+  async function fetchImageViaBridge(req) {
+    if (!bridgeConfigured() || !req.generated || !req.prompt) return null;
+    var q = '/api/img?prompt=' + encodeURIComponent(req.prompt) + '&width=' + (req.width || 1024) +
+      '&height=' + (req.height || 1024) + '&seed=' + (req.seed || 0) + '&model=' + encodeURIComponent(req.model || 'flux');
+    var res;
+    try {
+      res = await bridgeFetch(q, { method: 'GET', timeout: 240000 });
+    } catch (e) {
+      return { attempted: true, ok: false, network: true, message: shortErr(e), via: 'bridge' };
+    }
+    var ct = '';
+    try { ct = (res.headers && res.headers.get) ? String(res.headers.get('content-type') || '') : ''; } catch (e) {}
+    if (res.ok && /^image\//i.test(ct)) {
+      try {
+        var blob = await res.blob();
+        return {
+          ok: true, blob: blob, via: 'bridge',
+          ip: (res.headers && res.headers.get && res.headers.get('x-oci-image-ip')) || '',
+          rotations: (res.headers && res.headers.get && res.headers.get('x-oci-rotations')) || '0'
+        };
+      } catch (e) { return { attempted: true, ok: false, message: shortErr(e), via: 'bridge' }; }
+    }
+    var obj = null;
+    try { obj = JSON.parse(await res.text()); } catch (e) {}
+    if (res.status === 429 || (obj && (obj.free_limit || obj.error === 'free_limit'))) {
+      return {
+        attempted: true, ok: false, limit: true, via: 'bridge',
+        retryAfter: (obj && Number(obj.retryAfter)) || IMAGE_LIMIT_SECONDS,
+        message: (obj && obj.message) || 'free limit'
+      };
+    }
+    return { attempted: true, ok: false, message: (obj && (obj.message || obj.error)) || ('bridge HTTP ' + res.status), via: 'bridge' };
+  }
+  // One image attempt set: bridge proxy first (rotates the WARP exit on the free limit), then the
+  // phone's own connection. Never throws. Deduped per URL unless opts.fresh.
+  async function runImageJob(req, opts) {
+    opts = opts || {};
+    var jobKey = req.url;
+    if (!opts.fresh && imageJobs.has(jobKey)) return imageJobs.get(jobKey);
+    var p = (async function () {
+      var bridgeRes = null;
+      var hasKeyAuth = !!(req.headers && req.headers.Authorization);
+      if (req.generated && bridgeConfigured() && !hasKeyAuth) {
+        bridgeRes = await fetchImageViaBridge(req);
+        if (bridgeRes && bridgeRes.ok) return bridgeRes;
+      }
+      var direct = await fetchImageDirect(req);
+      if (direct.ok) return direct;
+      // A saved Pollinations key endpoint that answers non-limit 4xx falls back to the free endpoint.
+      if (req.fallbackUrl && !direct.limit) {
+        var fb = await fetchImageDirect({ url: req.fallbackUrl, headers: {} });
+        if (fb.ok || fb.limit) return fb;
+      }
+      if (bridgeRes && bridgeRes.limit) return bridgeRes;
+      return direct;
+    })();
+    imageJobs.set(jobKey, p);
+    var clear = function () { if (imageJobs.get(jobKey) === p) imageJobs.delete(jobKey); };
+    p.then(clear, clear);
+    return p;
+  }
+  async function downloadRemoteImage(url, name, mime) {
+    try {
+      var res = await fetchTimed(url, { method: 'GET', cache: 'no-store' }, null, 120000);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       var blob = await res.blob();
-      var ok2 = await saveBlob(name, mime, blob);
-      if (ok2) toast('Saved ' + name);
+      if (!/^image\//i.test(String(blob.type || ''))) throw new Error('not an image');
+      var ok = await saveBlob(name, mime || blob.type, blob);
+      if (ok) toast('Saved ' + name);
     } catch (e) {
       var n = native();
       if (n && n.downloadUrl) { n.downloadUrl(url, name, mime); toast('Downloading ' + name + ' - check Downloads'); }
@@ -3298,8 +3559,433 @@
     }
   }
 
+  function makeImageCard(art, msg, key) {
+    var card = el('div', 'artifact-card art-image-card');
+    card.dataset.artKey = key;
+    var head = el('div', 'art-head');
+    var kind = art.type === 'svg' ? '🖼 Image (SVG)' : '🖼 Image';
+    head.innerHTML = '<span class="art-kind">' + kind + '</span><span class="art-name">' + esc(truncate(art.prompt || art.title || art.url || 'image', 110)) + '</span>';
+    card.appendChild(head);
+
+    if (art.type === 'svg') {
+      var mediaSvg = el('div', 'art-media');
+      var imgSvg = document.createElement('img');
+      imgSvg.className = 'art-image'; imgSvg.alt = art.title || 'svg image';
+      imgSvg.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(art.svg);
+      mediaSvg.appendChild(imgSvg);
+      card.appendChild(mediaSvg);
+      var svgName = safeName(art.title || 'image.svg');
+      var actsSvg = el('div', 'art-actions');
+      var dlSvg = function () {
+        saveBlob(svgName, 'image/svg+xml', new Blob([art.svg], { type: 'image/svg+xml;charset=utf-8' })).then(function (ok) { if (ok) toast('Saved ' + svgName); });
+      };
+      actsSvg.appendChild(button('Open', function () {
+        var ov = document.createElement('img'); ov.src = imgSvg.src; ov.alt = imgSvg.alt;
+        openOverlay(art.title || 'Image', ov, dlSvg);
+      }));
+      actsSvg.appendChild(button('Download', dlSvg));
+      card.appendChild(actsSvg);
+      return card;
+    }
+
+    var req = imageRequestFor(art, msg, key);
+    if (!req) {
+      // Non-Pollinations remote image: plain <img>, fetch-then-save, DownloadManager fallback.
+      var rurl = art.url;
+      var media0 = el('div', 'art-media loading');
+      var img0 = document.createElement('img');
+      img0.className = 'art-image'; img0.alt = art.prompt || art.title || 'image'; img0.loading = 'lazy'; img0.src = rurl;
+      var err0 = el('div', 'art-error hidden'); err0.textContent = 'The image could not load. Check the connection and tap Retry.';
+      img0.addEventListener('load', function () { media0.classList.remove('loading'); media0.classList.remove('failed'); err0.classList.add('hidden'); });
+      img0.addEventListener('error', function () { media0.classList.remove('loading'); media0.classList.add('failed'); err0.classList.remove('hidden'); });
+      media0.appendChild(img0); media0.appendChild(err0);
+      card.appendChild(media0);
+      var nm0 = safeName((art.prompt || 'image').slice(0, 40).replace(/[^a-zA-Z0-9_-]+/g, '-') + '.jpg');
+      var acts0 = el('div', 'art-actions');
+      var dl0 = function () { downloadRemoteImage(rurl, nm0, guessMime(nm0) || 'image/jpeg'); };
+      acts0.appendChild(button('Open', function () { var ov = document.createElement('img'); ov.src = rurl; ov.alt = img0.alt; openOverlay(art.prompt || art.title || 'Image', ov, dl0); }));
+      acts0.appendChild(button('Download', dl0));
+      acts0.appendChild(button('Retry', function () {
+        media0.classList.add('loading'); media0.classList.remove('failed'); err0.classList.add('hidden');
+        img0.src = rurl + (rurl.indexOf('?') >= 0 ? '&' : '?') + 'r=' + Date.now();
+      }));
+      card.appendChild(acts0);
+      return card;
+    }
+
+    var media = el('div', 'art-media loading');
+    var img = document.createElement('img');
+    img.className = 'art-image';
+    img.alt = art.prompt || art.title || 'generated image';
+    img.decoding = 'async';
+    var prog = el('div', 'art-progress'); prog.textContent = 'Generating image…';
+    var err = el('div', 'art-error hidden');
+    err.textContent = 'The image could not load. Tap Retry.';
+    media.appendChild(img); media.appendChild(prog); media.appendChild(err);
+    card.appendChild(media);
+
+    var st = {
+      req: req, blob: null, objUrl: '', nativeId: '', name: '', mime: 'image/jpeg',
+      loading: false, persisting: false, autoTries: 0, timer: 0, until: 0
+    };
+    var btnRetry = null;
+    var actions = el('div', 'art-actions');
+
+    function setProg(text, visible) {
+      prog.textContent = text || '';
+      prog.classList.toggle('hidden', !visible);
+    }
+    function clearTimer() { if (st.timer) { clearInterval(st.timer); st.timer = 0; } }
+    function detached() { return !card.parentNode; }
+    function idbKey() { return 'oci_img_' + msg.id + ':' + key + ':' + shortHash(st.req.url); }
+    function persistImageRef() {
+      if (!st.blob || st.persisting) return;
+      st.persisting = true;
+      var blob = st.blob, name = st.name, mime = st.mime;
+      var n = native();
+      if (n && typeof n.recordStart === 'function') {
+        nativeStoreBlob(name, mime, 'image', blob).then(function (ref) {
+          st.persisting = false;
+          if (!ref || !ref.id) return;
+          st.nativeId = ref.id;
+          var meta = msg.meta = msg.meta || {};
+          meta.images = meta.images || {};
+          var prev = meta.images[key];
+          meta.images[key] = { id: ref.id, name: ref.name || name, mime: ref.mime || mime, size: Number(ref.size) || blob.size || 0 };
+          saveStateQuiet();
+          if (prev && prev.id && prev.id !== ref.id && n.removeAttachments) { try { n.removeAttachments(prev.id); } catch (e) {} }
+        }, function () { st.persisting = false; });
+      } else {
+        idbPut(idbKey(), blob).then(function () { st.persisting = false; }, function () { st.persisting = false; });
+      }
+    }
+    function applyBlob(blob) {
+      st.blob = blob;
+      applyImageBlobInfo(st, blob);
+      if (!st.objUrl) st.objUrl = URL.createObjectURL(blob);
+      imageBlobs.set(st.req.url, { blob: blob, objUrl: st.objUrl, name: st.name, mime: st.mime });
+      while (imageBlobs.size > IMAGE_CACHE_MAX) {
+        var first = imageBlobs.keys().next();
+        if (first.done) break;
+        var old = imageBlobs.get(first.value);
+        imageBlobs.delete(first.value);
+        if (old && old.objUrl && old.objUrl !== st.objUrl) { try { URL.revokeObjectURL(old.objUrl); } catch (e) {} }
+      }
+      media.classList.remove('failed');
+      media.classList.add('loading');
+      err.classList.add('hidden');
+      setProg('', false);
+      img.src = st.objUrl;
+      persistImageRef();
+    }
+    function showError(text) {
+      media.classList.remove('loading'); media.classList.add('failed');
+      setProg('', false);
+      err.textContent = text || 'The image could not load. Tap Retry.';
+      err.classList.remove('hidden');
+      if (btnRetry) btnRetry.classList.remove('hidden');
+    }
+    function showLimit(secs) {
+      media.classList.remove('loading'); media.classList.add('failed');
+      err.classList.add('hidden');
+      var wait = Math.max(1, Math.round(Number(secs) || IMAGE_LIMIT_SECONDS));
+      st.until = Date.now() + wait * 1000;
+      setProg('Pollinations free limit: 1 image every 45 s per network. Next try in ' + wait + 's…', true);
+      if (btnRetry) btnRetry.classList.remove('hidden');
+      clearTimer();
+      st.timer = setInterval(function () {
+        if (detached()) { clearTimer(); return; }
+        var left = Math.ceil((st.until - Date.now()) / 1000);
+        if (left <= 0) {
+          clearTimer();
+          setProg('Free limit window open - tap Retry or Regenerate.', true);
+          return;
+        }
+        setProg('Pollinations free limit: 1 image every 45 s per network. Next try in ' + left + 's…', true);
+      }, 1000);
+    }
+    function load(fresh) {
+      if (st.loading) return;
+      st.loading = true;
+      clearTimer();
+      media.classList.remove('failed'); media.classList.add('loading');
+      err.classList.add('hidden');
+      setProg('Generating image…', true);
+      runImageJob(st.req, { fresh: !!fresh }).then(function (r) {
+        st.loading = false;
+        if (detached()) return;
+        if (r && r.ok && r.blob) { applyBlob(r.blob); return; }
+        if (r && r.limit) {
+          showLimit(r.retryAfter);
+          if (st.autoTries < IMAGE_MAX_AUTO_RETRIES) {
+            st.autoTries += 1;
+            var waitMs = Math.max(2, Number(r.retryAfter) || IMAGE_LIMIT_SECONDS) * 1000 + 1500;
+            setTimeout(function () { if (!detached() && !st.objUrl) load(true); }, waitMs);
+          }
+          return;
+        }
+        showError('Image failed: ' + ((r && r.message) || 'network error') + ' - tap Retry.');
+      }, function (e) {
+        st.loading = false;
+        showError('Image failed: ' + shortErr(e) + ' - tap Retry.');
+      });
+    }
+    function adoptSaved() {
+      var meta = msg.meta && msg.meta.images && msg.meta.images[key];
+      if (!meta || !meta.id || !/^[a-z0-9]{2,64}$/.test(meta.id)) return false;
+      st.nativeId = meta.id;
+      st.mime = meta.mime || 'image/jpeg';
+      st.name = meta.name || imageNameFor(st.req, st.mime);
+      img.src = ATTACH_URL_BASE + meta.id;
+      media.classList.remove('failed');
+      err.classList.add('hidden');
+      setProg('', false);
+      return true;
+    }
+    function start() {
+      var cached = imageBlobs.get(st.req.url);
+      if (cached) {
+        st.blob = cached.blob; st.objUrl = cached.objUrl; st.mime = cached.mime; st.name = cached.name;
+        var metaNow = msg.meta && msg.meta.images && msg.meta.images[key];
+        if (metaNow && metaNow.id) st.nativeId = metaNow.id;
+        img.src = st.objUrl;
+        setProg('', false);
+        return;
+      }
+      if (adoptSaved()) return;
+      idbGet(idbKey()).then(function (blob) {
+        if (detached() || st.objUrl || st.nativeId || st.loading) return;
+        if (blob && blob.size) { applyBlob(blob); return; }
+        load(false);
+      });
+    }
+    img.addEventListener('load', function () {
+      media.classList.remove('loading'); media.classList.remove('failed'); err.classList.add('hidden');
+      if (btnRetry) btnRetry.classList.add('hidden');
+    });
+    img.addEventListener('error', function () {
+      if (st.loading) return;
+      if (st.objUrl) { showError('The generated image could not be shown. Tap Retry.'); return; }
+      if (st.nativeId) {
+        // Saved copy is gone (storage cleared): forget it and fetch a fresh one.
+        var g = msg.meta && msg.meta.images;
+        if (g && g[key] && g[key].id === st.nativeId) { delete g[key]; saveStateQuiet(); }
+        st.nativeId = '';
+        load(false);
+        return;
+      }
+      media.classList.remove('loading'); media.classList.add('failed');
+      setProg('', false); err.classList.remove('hidden');
+    });
+
+    st.showLimit = showLimit;
+    var dl = function () { downloadImage(art, st, msg, key, st.name || imageNameFor(st.req, st.mime), st.mime); };
+    actions.appendChild(button('Open', function () {
+      var src = st.objUrl || (st.nativeId ? ATTACH_URL_BASE + st.nativeId : img.src);
+      if (!src) { toast('The image is not loaded yet'); return; }
+      var ov = document.createElement('img'); ov.src = src; ov.alt = img.alt;
+      openOverlay(art.prompt || art.title || 'Image', ov, dl);
+    }));
+    actions.appendChild(button('Download', dl));
+    btnRetry = button('Retry', function () { st.autoTries = 0; load(true); });
+    btnRetry.classList.add('hidden');
+    actions.appendChild(btnRetry);
+    if (art.type === 'image') {
+      actions.appendChild(button('Regenerate', function () {
+        imageSeeds.set(msg.id + ':' + key, 1 + Math.floor(Math.random() * 999999999));
+        st.autoTries = 0;
+        st.req = imageRequestFor(art, msg, key);
+        st.blob = null; st.objUrl = ''; st.nativeId = ''; st.loading = false; st.persisting = false;
+        clearTimer();
+        setProg('Generating image…', true);
+        media.classList.add('loading'); media.classList.remove('failed'); err.classList.add('hidden');
+        if (btnRetry) btnRetry.classList.add('hidden');
+        load(true);
+      }));
+    }
+    card.appendChild(actions);
+    start();
+    return card;
+  }
+
+  async function downloadImage(art, st, msg, key, name, mime) {
+    try {
+      var finalName = st.name || name || 'image.jpg';
+      var finalMime = st.mime || mime || 'image/jpeg';
+      if (st.blob) {
+        var ok = await saveBlob(finalName, finalMime, st.blob);
+        if (ok) toast('Saved ' + finalName);
+        return;
+      }
+      var n = native();
+      if (st.nativeId && n && typeof n.saveAttachment === 'function' && /^[a-z0-9]{2,64}$/.test(st.nativeId)) {
+        var where = '';
+        try { where = n.saveAttachment(st.nativeId, finalName, finalMime); } catch (e) {}
+        if (where) { toast('Saved ' + finalName + ' to ' + where); return; }
+      }
+      // No bytes in memory: fetch one fresh copy (single pass, no auto wait).
+      var r = await runImageJob(st.req, { fresh: true });
+      if (r && r.ok && r.blob) {
+        applyImageBlobInfo(st, r.blob);
+        var ok2 = await saveBlob(st.name, st.mime, r.blob);
+        if (ok2) toast('Saved ' + st.name);
+        return;
+      }
+      if (r && r.limit) {
+        if (st.showLimit) st.showLimit(r.retryAfter);
+        toast('Pollinations free limit: 1 image every 45 s per network - retry in ' + (r.retryAfter || IMAGE_LIMIT_SECONDS) + 's');
+        return;
+      }
+      if (!isPollinationsUrl(st.req.url) && n && n.downloadUrl) {
+        n.downloadUrl(st.req.url, finalName, finalMime);
+        toast('Downloading ' + finalName + ' - check Downloads');
+        return;
+      }
+      toast('Download failed: ' + ((r && r.message) || 'no image bytes'));
+    } catch (e) {
+      toast('Download failed: ' + shortErr(e));
+    }
+  }
+
+  // v2.6: recordings persist. Native app: the blob is streamed into attachDir via
+  // OciNative.recordStart/recordChunk/recordEnd, and msg.meta.recordings[key] keeps
+  // { id, name, mime, ext, size, native:true }. Browser PWA: IndexedDB under oci_rec_<id>.
+  // findRecording rehydrates from the meta ref, so the video stays visible and downloadable
+  // after re-render, chat switch, or app restart.
+  function recordingKey(msg, key) { return msg.id + ':' + key; }
+  function savedRecordingRef(msg, key) {
+    var g = msg && msg.meta && msg.meta.recordings;
+    var r = g && g[key];
+    if (!r || !r.id || !/^[a-z0-9]{2,64}$/.test(String(r.id))) return null;
+    return r;
+  }
+  function recFromRef(ref, key) {
+    var isNative = ref.native !== false;
+    return {
+      id: ref.id,
+      nativeId: isNative ? ref.id : '',
+      native: isNative,
+      key: key,
+      url: isNative ? (ATTACH_URL_BASE + ref.id) : '',
+      mime: ref.mime || 'video/webm',
+      ext: ref.ext || (String(ref.mime || '').indexOf('mp4') >= 0 ? 'mp4' : 'webm'),
+      name: ref.name || ('video.' + (ref.ext || 'webm')),
+      size: Number(ref.size) || 0,
+      blob: null
+    };
+  }
   function findRecording(msg, key) {
-    return recordings.get(msg.id + ':' + key) || null;
+    var rk = recordingKey(msg, key);
+    var cached = recordings.get(rk);
+    if (cached) return cached;
+    var ref = savedRecordingRef(msg, key);
+    if (!ref) return null;
+    var rec = recFromRef(ref, key);
+    recordings.set(rk, rec);
+    return rec;
+  }
+  function recordingIdbKey(id) { return 'oci_rec_' + id; }
+  function storeRecordingRef(msg, key, ref) {
+    msg.meta = msg.meta || {};
+    msg.meta.recordings = msg.meta.recordings || {};
+    msg.meta.recordings[key] = ref;
+    saveStateQuiet();
+  }
+  // Persist a recorded blob and return the rec used by buildVideoResult.
+  async function persistRecording(msg, key, blob, mime, ext, name) {
+    var n = native();
+    if (n && typeof n.recordStart === 'function') {
+      var ref = await nativeStoreBlob(name, mime, 'video', blob);
+      if (ref && ref.id) {
+        var metaRef = {
+          id: ref.id,
+          name: ref.name || name,
+          mime: ref.mime || mime,
+          ext: ext || (String(mime || '').indexOf('mp4') >= 0 ? 'mp4' : 'webm'),
+          size: Number(ref.size) || blob.size || 0,
+          native: true
+        };
+        var prev = savedRecordingRef(msg, key);
+        storeRecordingRef(msg, key, metaRef);
+        if (prev && prev.id && prev.id !== metaRef.id && n.removeAttachments) { try { n.removeAttachments(prev.id); } catch (e) {} }
+        return { rec: recFromRef(metaRef, key), persisted: true };
+      }
+    }
+    // Browser PWA fallback (or native store unavailable): IndexedDB blob + meta ref.
+    var id = 'r' + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
+    id = id.replace(/[^a-z0-9]/g, '').slice(0, 40);
+    try {
+      await idbPut(recordingIdbKey(id), blob);
+      var idbRef = {
+        id: id,
+        name: name,
+        mime: mime,
+        ext: ext || (String(mime || '').indexOf('mp4') >= 0 ? 'mp4' : 'webm'),
+        size: blob.size || 0,
+        native: false
+      };
+      storeRecordingRef(msg, key, idbRef);
+      var rec2 = recFromRef(idbRef, key);
+      rec2.blob = blob;
+      rec2.url = URL.createObjectURL(blob);
+      return { rec: rec2, persisted: true };
+    } catch (e) {
+      // Last resort: session-only object URL (still visible until the app closes).
+      var tmp = { url: URL.createObjectURL(blob), mime: mime, ext: ext, name: name, native: false, ephemeral: true };
+      return { rec: tmp, persisted: false };
+    }
+  }
+  // Fill in a video element whose recording lives only in IndexedDB (browser PWA restart).
+  function hydrateRecording(rec, v) {
+    if (!rec || rec.url || !rec.id || !/^[a-z0-9]{2,64}$/.test(String(rec.id))) return;
+    idbGet(recordingIdbKey(rec.id)).then(function (blob) {
+      if (!blob || !blob.size) return;
+      rec.blob = blob;
+      rec.url = URL.createObjectURL(blob);
+      try { if (v) v.src = rec.url; } catch (e) {}
+    });
+  }
+  async function recordingBlob(rec) {
+    if (rec.blob && rec.blob.size) return rec.blob;
+    if (rec.nativeId) {
+      var res = await fetchTimed(rec.url, { method: 'GET', cache: 'no-store' }, null, 120000);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      var b = await res.blob();
+      if (!b.size) throw new Error('empty file');
+      rec.blob = b;
+      return b;
+    }
+    if (rec.id) {
+      var stored = await idbGet(recordingIdbKey(rec.id));
+      if (stored && stored.size) { rec.blob = stored; return stored; }
+    }
+    if (rec.url) {
+      var res2 = await fetchTimed(rec.url, { method: 'GET', cache: 'no-store' }, null, 120000);
+      if (!res2.ok) throw new Error('HTTP ' + res2.status);
+      return await res2.blob();
+    }
+    throw new Error('recording not available');
+  }
+  // Save a persisted recording: native attachDir copy goes straight to Downloads via
+  // OciNative.saveAttachment; IDB/object URL goes through saveBlob.
+  async function saveRecording(rec) {
+    if (rec.nativeId) {
+      var n = native();
+      if (n && typeof n.saveAttachment === 'function') {
+        var where = '';
+        try { where = n.saveAttachment(rec.nativeId, rec.name, rec.mime); } catch (e) {}
+        if (where) { toast('Saved ' + rec.name + ' to ' + where); return true; }
+      }
+    }
+    try {
+      var blob = await recordingBlob(rec);
+      var ok = await saveBlob(rec.name, rec.mime, blob);
+      if (ok) toast('Saved ' + rec.name);
+      return !!ok;
+    } catch (e) {
+      toast('Download failed: ' + shortErr(e));
+      return false;
+    }
   }
 
   function makeSiteCard(art, msg, key) {
@@ -3351,8 +4037,11 @@
   function videoElement(rec) {
     var v = document.createElement('video');
     v.className = 'art-video art-media';
+    v.controls = true;
     tuneMediaForSound(v); v.playsInline = true; v.setAttribute('playsinline', '');
-    v.preload = 'metadata'; v.src = rec.url;
+    v.preload = 'metadata';
+    if (rec.url) v.src = rec.url;
+    else hydrateRecording(rec, v);
     return v;
   }
 
@@ -3360,18 +4049,9 @@
     var box = el('div', 'art-video-result');
     box.appendChild(videoElement(rec));
     var acts = el('div', 'art-actions');
-    acts.appendChild(button('Download video', async function () {
-      try {
-        var res = await fetch(rec.url);
-        var blob = await res.blob();
-        var ok = await saveBlob(rec.name, rec.mime, blob);
-        if (ok) toast('Saved ' + rec.name);
-      } catch (e) { toast('Download failed: ' + shortErr(e)); }
-    }));
+    acts.appendChild(button('Download video', function () { saveRecording(rec); }));
     acts.appendChild(button('Open', function () {
-      openOverlay(rec.name, videoElement(rec), async function () {
-        try { var res = await fetch(rec.url); var blob = await res.blob(); var ok = await saveBlob(rec.name, rec.mime, blob); if (ok) toast('Saved ' + rec.name); } catch (e) { toast('Download failed'); }
-      });
+      openOverlay(rec.name, videoElement(rec), function () { saveRecording(rec); });
     }));
     box.appendChild(acts);
     return box;
@@ -3488,16 +4168,15 @@
       ensurePreviewVisible(card);
       await sleep(420);
       var result = await recordCanvas(frame, secs);
-      var rec = {
-        url: URL.createObjectURL(result.blob),
-        mime: result.mime,
-        ext: result.ext,
-        name: 'video-' + shortHash(msg.id + ':' + key + ':' + Date.now()) + '.' + result.ext
-      };
-      recordings.set(msg.id + ':' + key, rec);
+      var rname = 'video-' + shortHash(msg.id + ':' + key + ':' + Date.now()) + '.' + result.ext;
+      clearInterval(timer);
+      prog.textContent = 'Saving video on the phone…';
+      var stored = await persistRecording(msg, key, result.blob, result.mime, result.ext, rname);
+      var rec = stored.rec;
+      recordings.set(recordingKey(msg, key), rec);
       out.innerHTML = '';
       out.appendChild(buildVideoResult(rec));
-      toast('Video ready (' + secs + 's ' + result.ext.toUpperCase() + ') - tap Download video to save');
+      toast('Video ready (' + secs + 's ' + result.ext.toUpperCase() + ')' + (stored.persisted ? ' - kept on the phone' : ' - save it before closing the app') + ' - tap Download video to save');
     } catch (e) {
       out.innerHTML = '';
       var err = el('div', 'art-error');
@@ -3672,11 +4351,114 @@
     return 'browser';
   }
 
+  // ------------------------------------------------------------------ bridge status + IP rotation UI (v2.6)
+  function stopBridgePoll() {
+    if (bridgePollTimer) { clearInterval(bridgePollTimer); bridgePollTimer = 0; }
+  }
+  function bridgeEveryLabel(sec) {
+    var n = Number(sec) || 0;
+    if (!n) return 'off';
+    if (n % 3600 === 0) return (n / 3600) + 'h';
+    if (n % 60 === 0) return (n / 60) + 'm';
+    return n + 's';
+  }
+  async function refreshBridgeStatus() {
+    var box = document.getElementById('bridgeStatus');
+    if (!box) return;
+    if (!bridgeConfigured()) {
+      box.className = 'card-status';
+      box.textContent = 'Not connected - images fetch directly from this phone (free tier: 1 image every 45 s per network). Enter the bridge URL and pair code to route images through its rotating exit.';
+      return;
+    }
+    try {
+      var res = await bridgeFetch('/api/state', { timeout: 9000 });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      var st = await res.json();
+      window.__ociBridgeState = st;
+      var bits = [];
+      if (st.ip) bits.push('exit IP ' + st.ip + (st.loc ? ' (' + st.loc + ')' : ''));
+      bits.push('mode ' + (st.mode || '?'));
+      bits.push('rotations ' + (Number(st.rotations) || 0));
+      bits.push('auto-rotate ' + (st.autoRotate ? 'on' : 'off') + (Number(st.autoRotateEverySec) > 0 ? ' every ' + bridgeEveryLabel(st.autoRotateEverySec) : ''));
+      if (Number(st.imageCount) > 0) bits.push('images ' + st.imageCount);
+      if (st.busy) bits.push('busy: ' + st.busy);
+      box.className = 'card-status ok';
+      box.textContent = 'Bridge connected - ' + bits.join(' · ');
+      var auto = document.getElementById('bridgeAuto');
+      if (auto) auto.checked = !!st.autoRotate;
+      var every = document.getElementById('bridgeEvery');
+      if (every) {
+        var want = String(Number(st.autoRotateEverySec) || 0);
+        var found = false;
+        for (var i = 0; i < every.options.length; i++) if (every.options[i].value === want) { found = true; break; }
+        if (!found) {
+          var opt = document.createElement('option');
+          opt.value = want; opt.textContent = 'every ' + bridgeEveryLabel(want);
+          every.appendChild(opt);
+        }
+        every.value = want;
+      }
+    } catch (e) {
+      box.className = 'card-status';
+      box.textContent = 'Bridge unreachable: ' + shortErr(e) + ' - images fall back to this phone connection.';
+    }
+  }
+  async function rotateBridgeNow(btn) {
+    if (!bridgeConfigured()) { toast('Save the bridge URL and pair code first'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Rotating IP…'; }
+    try {
+      var res = await bridgeFetch('/api/rotate', { method: 'POST', timeout: 180000 });
+      var obj = null;
+      try { obj = await res.json(); } catch (e) {}
+      if (res.ok && obj && obj.ok) {
+        toast('IP rotated' + (obj.ip ? ' - new exit ' + obj.ip + (obj.loc ? ' (' + obj.loc + ')' : '') : ''));
+      } else {
+        toast('Rotate failed: ' + ((obj && (obj.message || obj.error)) || ('HTTP ' + res.status)));
+      }
+    } catch (e) {
+      toast('Rotate failed: ' + shortErr(e));
+    }
+    if (btn) { btn.disabled = false; btn.textContent = 'Rotate IP now'; }
+    await refreshBridgeStatus();
+  }
+  async function pushBridgeAuto() {
+    if (!bridgeConfigured()) return;
+    var auto = document.getElementById('bridgeAuto');
+    var every = document.getElementById('bridgeEvery');
+    var everyVal = every ? Number(every.value) || 0 : 0;
+    var body = { value: everyVal > 0 ? true : !!(auto && auto.checked), everySec: everyVal };
+    try {
+      var res = await bridgeFetch('/api/auto', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        timeout: 15000
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      var obj = await res.json();
+      toast('Auto-rotate ' + (obj.autoRotate ? 'on' : 'off') + (Number(obj.autoRotateEverySec) > 0 ? ' every ' + bridgeEveryLabel(obj.autoRotateEverySec) : ''));
+    } catch (e) {
+      toast('Auto-rotate update failed: ' + shortErr(e));
+    }
+    await refreshBridgeStatus();
+  }
+
   function renderEngine() {
     if (!dom.engine) return;
+    stopBridgePoll();
     var s = state.settings;
     var online = (typeof navigator === 'undefined' || navigator.onLine !== false);
     var secsOpts = [4, 6, 8, 10, 15].map(function (n) { return '<option value="' + n + '"' + (Number(s.videoSeconds) === n ? ' selected' : '') + '>' + n + ' seconds</option>'; }).join('');
+    var bstate = window.__ociBridgeState || {};
+    var bridgeAutoNow = !!bstate.autoRotate;
+    var bridgeEveryNow = Number(bstate.autoRotateEverySec) || 0;
+    var everyChoices = [0, 60, 300, 900, 1800, 3600];
+    if (bridgeEveryNow && everyChoices.indexOf(bridgeEveryNow) < 0) everyChoices.push(bridgeEveryNow);
+    everyChoices.sort(function (a, b) { return a - b; });
+    var everyOpts = everyChoices.map(function (n) {
+      return '<option value="' + n + '"' + (n === bridgeEveryNow ? ' selected' : '') + '>' + (n ? 'every ' + bridgeEveryLabel(n) : 'off') + '</option>';
+    }).join('');
+    var imgModeLabel = s.pollinationsKey ? 'flux · API key saved' : (bridgeConfigured() ? 'flux · via bridge, IP rotates' : 'flux · keyless (1 / 45 s per network)');
     dom.engine.innerHTML = '' +
       '<div class="card">' +
         '<div class="card-title">Standalone engine</div>' +
@@ -3688,8 +4470,8 @@
         '<div class="kv"><span>Chats on phone</span><b>' + state.chats.length + '</b></div>' +
         '<div class="kv"><span>Routing</span><b>31 models · free pool + Zen</b></div>' +
         '<div class="kv"><span>Text pool</span><b>openai-fast · unlimited</b></div>' +
-        '<div class="kv"><span>Images</span><b>flux · keyless</b></div>' +
-        '<div class="kv"><span>Video</span><b>recorded here from canvas</b></div>' +
+        '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + '</b></div>' +
+        '<div class="kv"><span>Video</span><b>recorded here from canvas, kept on the phone</b></div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Claude - Anthropic API key</div>' +
@@ -3720,14 +4502,33 @@
         '<div class="card-status" id="customStatus">' + (s.customBase && s.customModel ? 'Endpoint saved - pick "Custom API" in the model list.' : 'Not configured yet.') + '</div>' +
       '</div>' +
       '<div class="card">' +
+        '<div class="card-title">Images - Pollinations API key (optional)</div>' +
+        '<div class="card-sub">Keyless Pollinations allows 1 image every 45 seconds per network IP (HTTP 402, then it works again). With a bridge connected the app rotates its exit IP instead. With your own Pollinations key saved (enter.pollinations.ai), images call gen.pollinations.ai with your key and skip the free limit.</div>' +
+        '<label class="field-label" for="setPollinationsKey">API key</label>' +
+        '<input id="setPollinationsKey" class="field" type="password" placeholder="pk_… (optional)" autocomplete="off" spellcheck="false" value="' + esc(s.pollinationsKey || '') + '">' +
+        '<div class="row"><button id="savePollKey" class="btn primary" type="button">Save key</button><button id="clearPollKey" class="btn" type="button">Remove</button></div>' +
+        '<div class="card-status' + (s.pollinationsKey ? ' ok' : '') + '">' + (s.pollinationsKey ? 'Key saved - generated images use gen.pollinations.ai.' : 'No key - generated images use the free tier (1 image / 45 s per network).') + '</div>' +
+      '</div>' +
+      '<div class="card">' +
         '<div class="card-title">Video recording</div>' +
-        '<div class="card-sub">Website cards record the page\'s &lt;canvas&gt; animation for this long into a video (MP4 when the WebView supports it, otherwise WebM), shown inline and saved to Downloads.</div>' +
+        '<div class="card-sub">Website cards record the page\'s &lt;canvas&gt; animation for this long into a video (MP4 when the WebView supports it, otherwise WebM), shown inline, kept on the phone, and saved to Downloads.</div>' +
         '<label class="field-label" for="setVideoSecs">Length</label>' +
         '<select id="setVideoSecs" class="field">' + secsOpts + '</select>' +
       '</div>' +
       '<div class="card">' +
-        '<div class="card-title">Laptop bridge (optional)</div>' +
-        '<div class="card-sub">When the laptop is on, the OpenCode bridge still gives you the full engine (Codex Astra, OpenCode sessions, artifact server). Standalone keeps working when it is off.</div>' +
+        '<div class="card-title">Bridge server - image proxy + IP rotation (optional)</div>' +
+        '<div class="card-sub">The bridge (OpenCode-Infinite-Mobile server on your laptop or any always-on machine) gives you the full engine and a rotating WARP exit IP. When connected, generated images are fetched through the bridge: the bridge rotates its exit IP automatically whenever Pollinations answers 402 free-limit, so the 45-second limit disappears. Paste the bridge link (the <b>#k=</b> link fills the pair code automatically) and tap Save.</div>' +
+        '<label class="field-label" for="setBridgeBase">Bridge URL</label>' +
+        '<input id="setBridgeBase" class="field" type="url" placeholder="https://….trycloudflare.com" autocomplete="off" spellcheck="false" value="' + esc(s.bridgeBase || '') + '">' +
+        '<label class="field-label" for="setBridgeCode">Pair code</label>' +
+        '<input id="setBridgeCode" class="field" type="text" inputmode="numeric" placeholder="6-digit pair code" autocomplete="off" spellcheck="false" value="' + esc(s.bridgeCode || '') + '">' +
+        '<div class="row"><button id="saveBridgeBtn" class="btn primary" type="button">Save bridge</button><button id="clearBridgeBtn" class="btn" type="button">Clear</button></div>' +
+        '<div class="card-status" id="bridgeStatus">' + (bridgeConfigured() ? 'Checking bridge…' : 'Not connected - images fetch directly from this phone (free tier: 1 image every 45 s per network).') + '</div>' +
+        '<label class="field-label" for="bridgeAuto">Auto-rotate on the Pollinations free limit</label>' +
+        '<label class="row" style="gap:8px;align-items:center;margin-bottom:8px"><input id="bridgeAuto" type="checkbox"' + (bridgeAutoNow ? ' checked' : '') + '><span>Rotate the bridge exit IP automatically when a free limit answers</span></label>' +
+        '<label class="field-label" for="bridgeEvery">Automatic IP change on a timer</label>' +
+        '<select id="bridgeEvery" class="field">' + everyOpts + '</select>' +
+        '<div class="row"><button id="rotateIpBtn" class="btn primary" type="button">Rotate IP now</button></div>' +
         '<div class="row"><button id="openBridgeBtn" class="btn" type="button">Laptop bridge links…</button></div>' +
       '</div>' +
       '<div class="card">' +
@@ -3782,6 +4583,47 @@
       saveState();
       toast('Video length: ' + state.settings.videoSeconds + 's');
     });
+    $('savePollKey').addEventListener('click', function () {
+      state.settings.pollinationsKey = String($('setPollinationsKey').value || '').trim();
+      saveState();
+      renderEngine();
+      toast(state.settings.pollinationsKey ? 'Pollinations key saved - images use gen.pollinations.ai' : 'Pollinations key removed - back to the free tier');
+    });
+    $('clearPollKey').addEventListener('click', function () {
+      state.settings.pollinationsKey = '';
+      saveState();
+      renderEngine();
+      toast('Pollinations key removed - back to the free tier');
+    });
+    $('saveBridgeBtn').addEventListener('click', function () {
+      var rawBase = String($('setBridgeBase').value || '').trim();
+      var rawCode = String($('setBridgeCode').value || '').trim();
+      // Pasting the app link (https://host/#k=123456) fills the pair code automatically.
+      var km = /[?#&]k=([^&#\s]+)/.exec(rawBase);
+      if (km) {
+        if (!rawCode) rawCode = decodeURIComponent(km[1]);
+        rawBase = rawBase.split(/[?#]/)[0];
+      }
+      if (rawBase && !/^https?:\/\//i.test(rawBase)) rawBase = 'https://' + rawBase;
+      rawBase = rawBase.replace(/\/+$/, '');
+      if (rawBase && !/^https?:\/\/[^\s\/?#]+/i.test(rawBase)) rawBase = '';
+      rawCode = rawCode.replace(/\s+/g, '');
+      state.settings.bridgeBase = rawBase;
+      state.settings.bridgeCode = rawCode;
+      saveState();
+      renderEngine();
+      toast(bridgeConfigured() ? 'Bridge saved - images now route through its rotating exit' : 'Enter both the bridge URL and the pair code');
+    });
+    $('clearBridgeBtn').addEventListener('click', function () {
+      state.settings.bridgeBase = '';
+      state.settings.bridgeCode = '';
+      saveState();
+      renderEngine();
+      toast('Bridge cleared - standalone only');
+    });
+    $('rotateIpBtn').addEventListener('click', function (ev) { rotateBridgeNow(ev.target); });
+    $('bridgeAuto').addEventListener('change', function () { pushBridgeAuto(); });
+    $('bridgeEvery').addEventListener('change', function () { pushBridgeAuto(); });
     $('openBridgeBtn').addEventListener('click', function () {
       var n = native();
       if (n && n.openBridge) { try { n.openBridge(); return; } catch (e) {} }
@@ -3800,10 +4642,19 @@
       state.activeChatId = null;
       recordings.clear();
       imageSeeds.clear();
+      imageJobs.clear();
+      imageBlobs.forEach(function (v) { try { if (v && v.objUrl) URL.revokeObjectURL(v.objUrl); } catch (e) {} });
+      imageBlobs.clear();
+      var nClr = native();
+      if (nClr && nClr.clearAttachments) { try { nClr.clearAttachments(); } catch (e) {} }
       saveState();
       renderEngine();
       toast('All chats cleared');
     });
+    if (bridgeConfigured()) {
+      refreshBridgeStatus();
+      bridgePollTimer = setInterval(refreshBridgeStatus, 6000);
+    }
   }
 
   // ------------------------------------------------------------------ composer + send flow
@@ -4390,6 +5241,21 @@
       getPendingAttachments: function () { return pendingAttachments; }, getVisionCache: function () { return visionCache; },
       getAttachBatch: function () { return attachBatch; },
       attachIdle: function () { return prepareChain; },
+      // v2.6: images, recordings, bridge
+      IMAGE_GEN_ENDPOINT: IMAGE_GEN_ENDPOINT, IMAGE_LIMIT_SECONDS: IMAGE_LIMIT_SECONDS, IMAGE_MAX_AUTO_RETRIES: IMAGE_MAX_AUTO_RETRIES,
+      isPollinationsUrl: isPollinationsUrl, parseRetryAfterSeconds: parseRetryAfterSeconds, imageExtForMime: imageExtForMime,
+      imageNameFor: imageNameFor, pollinationsRequestForUrl: pollinationsRequestForUrl, imageRequestFor: imageRequestFor,
+      fetchImageDirect: fetchImageDirect, fetchImageViaBridge: fetchImageViaBridge, runImageJob: runImageJob,
+      imageRequestForUrl: function (u) { return pollinationsRequestForUrl(u); },
+      sanitizeMeta: sanitizeMeta, findRecording: findRecording, recFromRef: recFromRef, persistRecording: persistRecording,
+      saveRecording: saveRecording, recordingBlob: recordingBlob, savedRecordingRef: savedRecordingRef,
+      bridgeBase: bridgeBase, bridgeConfigured: bridgeConfigured, bridgeFetch: bridgeFetch,
+      getRecordings: function () { return recordings; }, getImageBlobs: function () { return imageBlobs; }, getImageJobs: function () { return imageJobs; },
+      resetV26Test: function () {
+        recordings.clear(); imageSeeds.clear(); imageJobs.clear();
+        imageBlobs.forEach(function (v) { try { if (v && v.objUrl) URL.revokeObjectURL(v.objUrl); } catch (e) {} });
+        imageBlobs.clear();
+      },
       resetAttachTest: function () {
         pendingAttachments = []; attachBatch = null; visionCache.clear(); blobStore.clear(); blobUrls.clear(); prepareChain = Promise.resolve();
       }
