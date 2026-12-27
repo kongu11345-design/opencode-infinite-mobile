@@ -1,4 +1,4 @@
-/* OpenCode Infinite 2.9 - standalone shell styled as the mobile bridge UI
+/* OpenCode Infinite 2.10 - standalone shell styled as the mobile bridge UI
    (same palette, topbar, grouped Model sheet, build Â· model bylines, MODEL/AGENT chips,
    paperclip + mic composer). Runs inside the Android WebView from bundled assets. */
 :root {
@@ -358,6 +358,8 @@ button { cursor: pointer; }
 .pick-tag.vid { border-color: #5d3a78; background: #211331; color: #dcb6ff; }
 .pick-tag.gal { border-color: #1f5145; background: #0b2420; color: #8ce8c4; }
 .pick-tag.doc { border-color: #5a451a; background: #2a200d; color: #ffe3a3; }
+/* v2.10: KEY tag on picker rows whose key is not saved yet */
+.pick-tag.key { border-color: #5a451a; background: #2a200d; color: #ffe3a3; }
 
 /* ------------------------------------------------------------------ artifacts */
 .artifact-card {
