@@ -1,4 +1,21 @@
 // OpenCode Infinite - standalone on-phone client (runs inside the Android WebView from bundled assets).
+// v2.10:
+//  - OpenCode Zen key card rebuilt: link to the browser Console (keys are created only there:
+//    Account -> Personal API keys -> Add API key), show/hide toggle, live "Verify key" probe against
+//    /zen/v1/chat/completions (401 invalid, 200 verified, 402 raw key accepted but empty balance,
+//    429 raw key accepted but free quota for this network used up) with the result + time on the card.
+//    Saving a key auto-verifies it; changing/clearing resets the check.
+//  - False-copy fixes: free Zen models use the keyless public bearer but are per-IP rate-limited
+//    (429 FreeUsageLimitError when used up); paid Zen models need the key AND a positive account
+//    balance (a $0 balance answers 402); the browser PWA cannot call opencode.ai (CORS - only the
+//    APK's native HTTP bridge bypasses it); counts are computed from MODELS, not hardcoded.
+//  - Routing fix: the 92 bundled vendor/Zen models now carry their real Zen surface + gateway base
+//    even before the live catalog loads (responses / messages / interactions / chat-completions), so
+//    "Zen key only" no longer sends GPT-6.x to /chat/completions or Claude to the wrong surface.
+//  - Friendly Zen errors: 401/403 key rejected, 402 balance empty, 429 free quota used up with the
+//    Retry-After wait; picker items show "needs Zen key" when no key is saved.
+//  - Engine input bug: re-rendering the Engine view (save/clear/theme/catalog/health) keeps unsaved
+//    text in other fields and the scroll position instead of wiping them.
 // v2.9:
 //  - live catalog: GET https://opencode.ai/zen/v1/models (145 models) merged over the bundled 97 chat
 //    entries. New chat ids join the picker with real context/cost/surface; image, video, speech,
@@ -91,7 +108,8 @@
   var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   var FREE_CHAR_LIMIT = 14500;
   var ZEN_CHAR_LIMIT = 60000;
-  var APP_VERSION = '2.9';
+  var ZEN_CONSOLE_URL = 'https://opencode.ai/console';
+  var APP_VERSION = '2.10';
   // v2.9 secrets that live in the encrypted native vault (Android Keystore AES-GCM) when available.
   var SECRET_KEYS = ['anthropicKey', 'openaiKey', 'geminiKey', 'xaiKey', 'deepseekKey', 'zenKey', 'customKey', 'pollinationsKey'];
   // v2.9 explicit-notice fallback order. 'local' = first discovered Ollama model.
@@ -439,7 +457,8 @@
         pollinationsKey: '', bridgeBase: '', bridgeCode: '', videoSeconds: VIDEO_DEFAULT_SECONDS, theme: 'dark',
         ollamaBase: '', ollamaModels: [],
         fallbackEnabled: true, fallbackChain: DEFAULT_FALLBACK_CHAIN.slice(),
-        pinHash: '', pinSalt: '', catalogAt: 0
+        pinHash: '', pinSalt: '', catalogAt: 0,
+        zenKeyCheck: null
       }
     };
   }
@@ -499,6 +518,15 @@
         if (fc.length) s.settings.fallbackChain = fc.slice(0, 12);
       }
       if (raw.settings.catalogAt != null) s.settings.catalogAt = Number(raw.settings.catalogAt) || 0;
+      if (raw.settings.zenKeyCheck && typeof raw.settings.zenKeyCheck === 'object') {
+        var zc = raw.settings.zenKeyCheck;
+        if (typeof zc.fp === 'string' && zc.fp) {
+          s.settings.zenKeyCheck = {
+            fp: zc.fp.slice(0, 32), state: String(zc.state || '').slice(0, 24), ok: !!zc.ok,
+            status: Number(zc.status) || 0, at: Number(zc.at) || 0, msg: String(zc.msg || '').slice(0, 300)
+          };
+        }
+      }
     }
     if (Array.isArray(raw.usage)) {
       s.usage = raw.usage.filter(function (u) { return u && typeof u === 'object'; }).slice(-USAGE_MAX).map(function (u) {
@@ -1562,7 +1590,25 @@
     var code = (err && err.code) || (j && j.code) || '';
     var message = (err && err.message) || (j && j.message) || text.slice(0, 300) || ('HTTP ' + res.status);
     if (typeof message !== 'string') { try { message = JSON.stringify(message); } catch (e) { message = String(message); } }
-    return { code: String(code || ''), message: message };
+    var retryAfter = 0;
+    try {
+      var ra = res && res.headers && res.headers.get ? res.headers.get('retry-after') : '';
+      if (ra) {
+        var rn = Number(ra);
+        if (!isFinite(rn)) {
+          var rd = Date.parse(String(ra));
+          if (!isNaN(rd)) rn = Math.max(0, Math.round((rd - Date.now()) / 1000));
+        }
+        if (isFinite(rn) && rn > 0) retryAfter = Math.round(rn);
+      }
+    } catch (e) {}
+    return { code: String(code || ''), message: message, retryAfter: retryAfter };
+  }
+
+  function waitLabel(secs) {
+    var n = Math.max(1, Math.round(Number(secs) || 0));
+    if (n < 90) return n + 's';
+    return '~' + Math.ceil(n / 60) + ' min';
   }
 
   function waitHint(message) {
@@ -1571,6 +1617,131 @@
     if (!m) return 0;
     var n = Number(m[1]);
     return isFinite(n) && n > 0 ? n : 0;
+  }
+
+  // v2.10: turn Zen's raw HTTP status into the real cause + the next step. `keyed` = the attempt
+  // sent a saved Zen key (so a 401/402 is about that key/account, not about a keyless request).
+  function zenErrMessage(status, info, keyed) {
+    info = info || {};
+    var code = String(info.code || '');
+    var msg = String(info.message || '').replace(/\s+/g, ' ').trim();
+    var secs = Number(info.retryAfter) || waitHint(msg) || 0;
+    if (status === 401 || status === 403) {
+      if (keyed) return 'Zen rejected the key (HTTP ' + status + (msg ? ': ' + msg : '') + ') - replace the Zen key in Engine';
+      return 'Zen needs a key for this model (HTTP ' + status + ') - add a Zen API key in Engine';
+    }
+    if (status === 402) {
+      return 'Zen balance is empty for paid models (HTTP 402) - add credit in the OpenCode Console (opencode.ai/console, Billing), or pick a zero-cost/free model';
+    }
+    if (status === 429) {
+      var head = /FreeUsageLimit|Free usage limit/i.test(code + ' ' + msg) ? 'Zen free quota for this network is used up (HTTP 429)' : 'Zen rate limit (HTTP 429)';
+      return head + (secs ? ' - retry in ' + waitLabel(secs) : '') + (keyed ? '; paid Zen models need a Zen key with account balance' : '');
+    }
+    if (status === 400 || status === 404 || status === 422) {
+      return 'Zen answered HTTP ' + status + (msg ? ': ' + msg : '') + ' - the model id or surface was refused';
+    }
+    return 'Zen HTTP ' + status + (msg ? ': ' + msg : '');
+  }
+
+  // v2.10: Zen key verification + picker key hints. The probe posts to the same endpoint the chat
+  // uses with a zero-cost model and a tiny max_tokens: 401/403 = rejected; 200 = accepted and
+  // answered; 429 = accepted but the free quota for this network is used up; 402 = accepted but
+  // the account balance is empty. The verdict is stamped with the key fingerprint so editing the
+  // key invalidates it. Nothing here ever logs or returns the key itself.
+  var ZEN_PROBE_MODEL = 'big-pickle';
+  function zenKeySaved() { return !!String((state && state.settings && state.settings.zenKey) || '').trim(); }
+  function zenKeyFp(key) { key = String(key || '').trim(); return key ? shortHash(key) : ''; }
+  function zenFreeIds() { return Object.keys(MODELS).filter(function (id) { return MODELS[id] && MODELS[id].kind === 'zen-free'; }); }
+  function zenCheckFor(key) {
+    var zc = state && state.settings && state.settings.zenKeyCheck;
+    if (!zc || !key || zc.fp !== zenKeyFp(key)) return null;
+    return zc;
+  }
+  function zenVerifySummary(zc, hasKey, freeCount) {
+    var fc = freeCount == null ? zenFreeIds().length : freeCount;
+    if (!hasKey) return 'No key saved - the ' + fc + ' zero-cost Zen models still answer keyless on the public bearer (rate-limited per network IP; HTTP 429 when that quota is used up). Paid Zen models show the key prompt.';
+    if (!zc) return 'Key saved - not verified yet. Tap "Verify key" for a live probe against opencode.ai.';
+    var when = zc.at ? relTime(zc.at) : '';
+    if (zc.state === 'ok') return 'Verified ' + when + ' - Zen accepted the key and ' + ZEN_PROBE_MODEL + ' answered (HTTP ' + zc.status + ').';
+    if (zc.state === 'accepted_quota') return 'Key accepted ' + when + ' (HTTP 429) - the ' + ZEN_PROBE_MODEL + ' probe is rate-limited for this network right now, so the key itself is valid. Paid Zen models still need a positive account balance.';
+    if (zc.state === 'accepted_empty') return 'Key accepted ' + when + ' but the account balance is empty (HTTP 402) - paid Zen models will not answer until credit is added in the OpenCode Console billing page.';
+    if (zc.state === 'bad') return 'Key rejected ' + when + ' (HTTP ' + zc.status + '): ' + (zc.msg || 'Invalid credential') + '. Paste a fresh key from opencode.ai/console.';
+    return 'Not verified ' + when + ' (HTTP ' + (zc.status || '?') + '): ' + (zc.msg || 'no answer from opencode.ai') + '.';
+  }
+  function zenCheckToast(zc) {
+    if (!zc) return 'Zen key not verified';
+    if (zc.state === 'ok') return 'Zen key verified - key accepted';
+    if (zc.state === 'accepted_quota') return 'Zen key accepted - free probe is rate-limited here (HTTP 429)';
+    if (zc.state === 'accepted_empty') return 'Zen key accepted - balance is empty (HTTP 402)';
+    if (zc.state === 'bad') return 'Zen rejected this key (HTTP ' + zc.status + ')';
+    return 'Zen verify failed: ' + (zc.msg || ('HTTP ' + zc.status));
+  }
+  async function verifyZenKey(key) {
+    key = String(key || '').trim();
+    if (!key) throw new Error('Enter a Zen API key first');
+    var res;
+    try {
+      res = await apiFetch(ZEN_ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + key },
+        body: JSON.stringify({ model: ZEN_PROBE_MODEL, messages: [{ role: 'user', content: 'Reply with OK.' }], max_tokens: 16, stream: false }),
+        cache: 'no-store'
+      }, null, 30000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      return { fp: zenKeyFp(key), state: 'network', ok: false, status: 0, at: Date.now(), msg: shortErr(e) };
+    }
+    if (res.ok) {
+      try { await res.text(); } catch (e) {}
+      return { fp: zenKeyFp(key), state: 'ok', ok: true, status: res.status, at: Date.now(), msg: 'key accepted' };
+    }
+    var info = await readErrorBody(res);
+    var st = res.status;
+    if (st === 401 || st === 403) return { fp: zenKeyFp(key), state: 'bad', ok: false, status: st, at: Date.now(), msg: String(info.message || 'Invalid credential').slice(0, 200) };
+    if (st === 402) return { fp: zenKeyFp(key), state: 'accepted_empty', ok: true, status: st, at: Date.now(), msg: String(info.message || '').slice(0, 200) };
+    if (st === 429) return { fp: zenKeyFp(key), state: 'accepted_quota', ok: true, status: st, at: Date.now(), msg: String(info.message || '').slice(0, 200) };
+    return { fp: zenKeyFp(key), state: 'http_' + st, ok: false, status: st, at: Date.now(), msg: String(info.message || '').slice(0, 200) };
+  }
+  async function runZenVerify() {
+    var keyVal = String((state.settings && state.settings.zenKey) || '').trim();
+    var st = (typeof document !== 'undefined') ? document.getElementById('zenStatus') : null;
+    var btn = (typeof document !== 'undefined') ? document.getElementById('verifyZenKey') : null;
+    if (!keyVal) {
+      if (st) st.textContent = 'Enter a Zen API key and tap Save key first.';
+      toast('Enter a Zen API key first');
+      return null;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = 'Verifying\u2026'; }
+    if (st) st.textContent = 'Checking the key live against opencode.ai \u2026';
+    try {
+      var zc = await verifyZenKey(keyVal);
+      if (String((state.settings && state.settings.zenKey) || '').trim() !== keyVal) return zc;
+      state.settings.zenKeyCheck = zc;
+      saveState();
+      if (dom && dom.engine && typeof renderEngine === 'function') renderEngine();
+      toast(zenCheckToast(zc));
+      return zc;
+    } catch (e) {
+      if (st) st.textContent = 'Verify failed: ' + shortErr(e);
+      toast('Verify failed: ' + shortErr(e));
+      if (btn) { btn.disabled = false; btn.textContent = 'Verify key'; }
+      return null;
+    }
+  }
+  // Pickers: why a model needs a key right now (drives the KEY tag + the post-pick toast).
+  function modelKeyHint(m) {
+    if (!m) return '';
+    var s = (state && state.settings) || {};
+    var zk = !!String(s.zenKey || '').trim();
+    var brand = { openai: 'OpenAI', anthropic: 'Anthropic', google: 'Gemini', xai: 'xAI', deepseek: 'DeepSeek' }[m.kind];
+    if (brand) {
+      var vk = { openai: 'openaiKey', anthropic: 'anthropicKey', google: 'geminiKey', xai: 'xaiKey', deepseek: 'deepseekKey' }[m.kind];
+      if (String(s[vk] || '').trim()) return '';
+      return zk ? '' : brand + ' or Zen API key needed (Engine)';
+    }
+    if (m.kind === 'zen') return zk ? '' : 'needs a Zen API key + account balance (Engine)';
+    if (m.kind === 'catalog' && !m.free) return zk ? '' : 'needs a Zen API key + account balance (Engine)';
+    return '';
   }
 
   // Shared OpenAI-compatible POST + SSE consumption for the vendor APIs (OpenAI, xAI, DeepSeek)
@@ -1809,9 +1980,11 @@
         return { model: model, provider: 'zen' };
       }
       var info = await readErrorBody(res);
-      lastErr = new Error('Zen ' + res.status + ': ' + info.message);
+      var keyedA = auths[a] !== 'public';
+      lastErr = new Error(zenErrMessage(res.status, info, keyedA));
       lastErr.status = res.status;
       lastErr.code = info.code || '';
+      lastErr.retryAfter = info.retryAfter || 0;
       if (opts.free && a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
       throw lastErr;
     }
@@ -1836,7 +2009,7 @@
     await consumeOpenAiStream(res, opts.onDelta, opts.signal);
   }
 
-  function shortErr(e) { return String(e && e.message ? e.message : e).replace(/\s+/g, ' ').slice(0, 120); }
+  function shortErr(e) { return String(e && e.message ? e.message : e).replace(/\s+/g, ' ').slice(0, 240); }
 
   // v2.8 exact routing. The picked model's own kind decides the endpoint; the exact id is sent;
   // when a vendor API is not reachable and the operator saved a Zen key, the SAME id is tried via
@@ -1911,7 +2084,7 @@
         }
       }
       if (k === 'catalog') {
-        var cmeta = CATALOG_META[cfg.id] || {};
+        var cmeta = metaFor(cfg.id) || {};
         var cbase = String(cmeta.base || '');
         var cpath = String(cmeta.path || '');
         var csurf = String(cmeta.surface || cfg.api || 'chat-completions');
@@ -1947,7 +2120,7 @@
       if (k === 'zen') {
         if (!zenKey) throw new Error(cfg.label + ' (' + cfg.id + ') needs an OpenCode Zen API key - add it in Engine.');
         setStatus('Asking OpenCode Zen \u00b7 ' + cfg.id + '.');
-        var zmeta = CATALOG_META[cfg.id] || {};
+        var zmeta = metaFor(cfg.id) || {};
         var zerr1 = null;
         if (zmeta.base && zmeta.surface && zmeta.surface !== 'chat-completions') {
           try {
@@ -1998,7 +2171,7 @@
       }
       if (zenKey) {
         setStatus('Trying ' + cfg.label + ' via OpenCode Zen.');
-        var bmeta = CATALOG_META[cfg.id] || {};
+        var bmeta = metaFor(cfg.id) || {};
         var bzerr = null;
         if (bmeta.base && bmeta.surface && bmeta.surface !== 'chat-completions') {
           try {
@@ -2231,6 +2404,31 @@
   // with the exact id on the surface the catalog names. Media models populate the Media screen.
   var ZEN_CATALOG = {};          // id -> raw catalog entry (last fetched)
   var CATALOG_META = {};         // id -> { kind, surface, base, path, canon, ctx, free, price, inputs, outputs }
+  // v2.10 bundled Zen surface map for the 92 chat models compiled from the live /zen/v1/models
+  // catalog (2026-12-27): each id's own recommended surface + gateway base, so a saved Zen key
+  // routes correctly even before the live catalog has loaded. applyCatalog() overwrites with the
+  // fresh catalog values when it lands; metaFor() falls back to these.
+  var ZEN_ROUTE_GROUPS = [
+    ['chat-completions', 'https://opencode.ai/inference/openai/v1', '', false,
+      ['deepseek-v4.1-flash-free','deepseek-v4-pro','deepseek-v4.1-flash','deepseek-v4.1-flash-fast','deepseek-v4.1-flash-ultra-fast','big-pickle','iceman-free','qwen3.8-max','qwen3.8-omni-flash','glm-5.3','glm-5.3-fast','glm-5.3-flash','kimi-k3','kimi-k3.1-pro','kimi-k3.1-pro-fast','minimax-m3.1-flash','minimax-m2.5','minimax-m2.7','minimax-m3','mistral-large-4','nemotron-3.5-lightning-free','nemotron-3.5-super-vl-free','nemotron-3.5-super-vl','hy4-flash-free','hy4','mimo-v2.6-flash-free','amazon-ergo-1.0','flint-v1.1-free']],
+    ['interactions', 'https://opencode.ai/inference/google/v1beta', '', true,
+      ['gemini-3.5-flash','gemini-3.5-flash-lite','gemini-3.6-flash','gemini-3.7-flash','gemini-3.8-flash','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon','gemini-helium']],
+    ['messages', 'https://opencode.ai/inference/anthropic/v1', '', false,
+      ['claude-fable-5','claude-fable-5-1','claude-fable-5-2','claude-haiku-4-5','claude-haiku-5-5','claude-opus-4-5','claude-opus-4-6','claude-opus-4-7','claude-opus-4-8','claude-opus-5','claude-opus-5-5','claude-opus-5-6','claude-sonnet-4-6','claude-sonnet-5','claude-sonnet-5-5','claude-sonnet-5-6','qwen3.5-plus','qwen3.6-plus','qwen3.8-flash']],
+    ['responses', 'https://opencode.ai/inference/openai/v1', '', false,
+      ['gpt-5','gpt-5-codex','gpt-5.1','gpt-5.1-codex','gpt-5.1-codex-max','gpt-5.1-codex-mini','gpt-5.2','gpt-5.2-codex','gpt-5.3-codex','gpt-5.3-codex-spark','gpt-5.4','gpt-5.4-mini','gpt-5.4-nano','gpt-5.4-pro','gpt-5.5','gpt-5.5-pro','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-6-astra','gpt-6-luna','gpt-6-sol','gpt-6.1-sol','gpt-6.2-astra','gpt-6.2-sol','gpt-6.3-astra','grok-4.5','grok-4.6','grok-4.7','grok-build-0.1','muse-ember-1.1-free','muse-ember-1.0','muse-ember-1.1','muse-spark-1.2','muse-spark-1.3','muse-wonder-1.0']]
+  ];
+  var BUNDLED_META = (function () {
+    var out = {};
+    for (var i = 0; i < ZEN_ROUTE_GROUPS.length; i++) {
+      var g = ZEN_ROUTE_GROUPS[i];
+      for (var k = 0; k < g[4].length; k++) {
+        out[g[4][k]] = { surface: g[0], base: g[1], path: g[2], hasGenerateContent: !!g[3], bundled: true };
+      }
+    }
+    return out;
+  })();
+  function metaFor(id) { return CATALOG_META[id] || BUNDLED_META[id] || null; }
   var CATALOG_MEDIA = { image: [], video: [], speech: [], transcription: [], embedding: [], decision: [], realtime: [] };
   var CATALOG_CHAT_ADDED = [];   // ids added to MODELS from the live catalog
   var ZEN_GATEWAY_ORIGIN = 'https://opencode.ai/inference/';
@@ -2629,9 +2827,11 @@
         return { model: model, provider: 'zen-gateway', route: useApi };
       }
       var info = await readErrorBody(res);
-      lastErr = new Error('Zen ' + res.status + ': ' + info.message);
+      var keyedG = auths[a] !== 'public';
+      lastErr = new Error(zenErrMessage(res.status, info, keyedG));
       lastErr.status = res.status;
       lastErr.code = info.code || '';
+      lastErr.retryAfter = info.retryAfter || 0;
       if (opts.free && a < auths.length - 1 && (res.status === 401 || res.status === 403 || res.status === 429)) continue;
       throw lastErr;
     }
@@ -3514,10 +3714,10 @@
       '<div class="card">' +
         '<div class="card-title">' + (isImage ? 'Image generation' : isVideo ? 'Video generation' : 'Speech (text to audio)') + '</div>' +
         '<div class="card-sub">' + (isImage
-          ? 'Real image models from the live OpenCode catalog (GPT Image 2.5 Sunburst, Nano Banana 3, Seedream 5.5, Grok Imagine, MiniMax H3 Image, Muse Image 2). They call the Zen gateway with your Zen key (Engine). Pollinations Flux is keyless.'
+          ? 'Image models from the live OpenCode catalog (GPT Image 2.5 Sunburst, Nano Banana 3, Seedream 5.5, Grok Imagine, MiniMax H3 Image, Muse Image 2) call the Zen gateway with your Zen key (Engine) and need a positive Console balance - a $0 balance answers HTTP 402. Pollinations Flux is keyless (free tier). The list fills in after the catalog loads.'
           : isVideo
-            ? 'Real video models from the catalog (Veo 3.1, Seedance 2.5, MiniMax H3, Grok Imagine Video, Muse Video, Gemini Omni). Jobs submit, poll and download the finished MP4; a Zen key is required. The free canvas studio (Engine) records 10-30 minute videos without a key.'
-            : 'Real speech models from the catalog (Kokoro 82M, Sonic 3, Grok Voice TTS, Gemini TTS, Voxtral). They return playable audio; a Zen key is required.') +
+            ? 'Video models from the catalog (Veo 3.1, Seedance 2.5, MiniMax H3, Grok Imagine Video, Muse Video, Gemini Omni) submit, poll and download the finished MP4; a Zen key with account balance is required (HTTP 401/402 without). The free canvas studio (Engine) records 10-30 minute videos without a key. The list fills in after the catalog loads.'
+            : 'Speech models from the catalog (Kokoro 82M, Sonic 3, Grok Voice TTS, Gemini TTS, Voxtral) return playable audio; a Zen key with account balance is required (HTTP 401/402 without). The list fills in after the catalog loads.') +
         '</div>' +
         '<label class="field-label" for="mediaModel">Model</label>' +
         '<select id="mediaModel" class="field">' + mediaModelOptions(kind, sel) + '</select>' +
@@ -3531,7 +3731,7 @@
       '</div>' +
       (isAudio ? '<div class="card">' +
         '<div class="card-title">Transcribe audio (speech to text)</div>' +
-        '<div class="card-sub">Real transcription models from the catalog: Whisper Large v3 / Turbo, GPT Transcribe, Gemini Transcribe 1, Voxtral. Upload a recording and get the text back.</div>' +
+        '<div class="card-sub">Transcription models from the catalog: Whisper Large v3 / Turbo, GPT Transcribe, Gemini Transcribe 1, Voxtral. Upload a recording and get the text back; a Zen key with account balance is required. The list fills in after the catalog loads.</div>' +
         '<label class="field-label" for="transcribeModel">Model</label>' +
         '<select id="transcribeModel" class="field">' + mediaModelOptions('transcription', mediaModelSel.transcription || '') + '</select>' +
         '<input id="transcribeFile" type="file" accept="audio/*" class="field">' +
@@ -6458,6 +6658,10 @@
         main.appendChild(nm); main.appendChild(sb);
         btn.appendChild(main);
         if (m.free) { var tag = el('span', 'pick-tag'); tag.textContent = 'FREE'; btn.appendChild(tag); }
+        else {
+          var kh = modelKeyHint(m);
+          if (kh) { var ktag = el('span', 'pick-tag key'); ktag.textContent = 'KEY'; ktag.title = kh; btn.appendChild(ktag); }
+        }
         if (active) { var chk = el('span', 'pick-check'); chk.setAttribute('aria-label', 'Current'); chk.textContent = '\u2713'; btn.appendChild(chk); }
         btn.addEventListener('click', function () { chooseModel(id); });
         list.appendChild(btn);
@@ -6469,7 +6673,7 @@
       container.appendChild(empty);
     }
     var mediaHint = el('div', 'pick-media-hint');
-    mediaHint.textContent = 'Image, video, speech, transcription, embedding and decision models live in the Media tab and the Engine model health tests.';
+    mediaHint.textContent = 'Image, video, speech and transcription models live in the Media tab (Zen catalog models need a Zen key with account balance; Pollinations images are keyless). Embedding, decision and realtime entries are fetched with the catalog but have no screen in this app yet.';
     container.appendChild(mediaHint);
   }
 
@@ -6477,7 +6681,7 @@
     var pickState = { filter: 'all', q: '' };
     openSheet('Model', function (body) {
       var note = el('p', 'sheet-note');
-      note.innerHTML = 'These are <b>real models</b> with their real ids - the bundled OpenCode catalog plus anything new from the live Zen catalog on this phone. The picked id is sent exactly to its own provider; a different model answers only through the <b>visible fallback chain</b> in Engine, and the bubble then names the real model and the failure reason. <b>ChatGPT</b> (OpenAI), <b>Claude</b> (Anthropic), <b>Gemini</b> (Google), <b>Grok</b> (xAI) and <b>DeepSeek</b> call their vendor API with the key saved in Engine; with no vendor key they try OpenCode Zen with your Zen key under the same id. <b>Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon, Flint</b> and the DeepSeek fast variants are OpenCode Zen models (Zen key in Engine). <b>FREE</b> needs no key: the Zen zero-cost models (public bearer), <b>Nemotron 3.5 Lightning</b> via Pollinations (openai-fast) and the 3 LLM7 turbo models. <b>Local · Ollama</b> models stream from your own Ollama server with no quota.';
+      note.innerHTML = 'These are <b>real models</b> with their real ids - the bundled catalog plus anything new from the live OpenCode Zen catalog on this phone. The picked id is sent to its own provider; a different model answers only through the <b>visible fallback chain</b> in Engine, and the reply bubble then names the real answerer and the failure reason. <b>ChatGPT</b> (OpenAI), <b>Claude</b> (Anthropic), <b>Gemini</b> (Google), <b>Grok</b> (xAI) and <b>DeepSeek</b> call their vendor API with the key saved in Engine; with no vendor key, the same id is tried via OpenCode Zen using your saved Zen key. <b>Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon, Flint</b> and the DeepSeek fast variants are OpenCode Zen models: they need your Zen key in Engine <i>and</i> a positive balance on that OpenCode Console account (a $0 balance answers HTTP 402). <b>FREE</b> needs no key - the zero-cost Zen models (keyless public bearer, rate-limited per network IP: HTTP 429 when used up), <b>Nemotron 3.5 Lightning</b> via Pollinations (openai-fast, 1 request / 45 s per IP) and the 3 LLM7 turbo models (free token allowance per IP). <b>KEY</b> marks a model whose key is not saved yet. <b>Local · Ollama</b> streams from your own Ollama server with no quota. Zen routes work only inside the APK - the browser PWA is blocked by opencode.ai CORS.';
       body.appendChild(note);
       var search = el('input', 'field');
       search.type = 'search'; search.placeholder = 'Search models (id, name, provider)'; search.autocomplete = 'off'; search.spellcheck = false;
@@ -6513,7 +6717,8 @@
       dom.chatTitle.textContent = chat.title || 'New chat';
       dom.chatSub.textContent = 'build \u00b7 ' + modelLabel(state.model);
     }
-    toast('Model: ' + modelLabel(id));
+    var hint = modelKeyHint(MODELS[id]);
+    toast('Model: ' + modelLabel(id) + (hint ? ' - ' + hint : ''));
   }
 
   function openAgentSheet() {
@@ -6724,6 +6929,23 @@
   function renderEngine() {
     if (!dom.engine) return;
     stopBridgePoll();
+    // v2.10: keep unsaved drafts in the Engine text fields and the scroll position across a
+    // re-render (saving one card, Verify key, catalog refresh, health tests, theme toggle). A
+    // field counts as a draft only when its live value differs from the rendered value attribute;
+    // the PIN field is never kept, and selects/checkboxes keep their own handlers.
+    var drafts = {};
+    var prevScroll = 0;
+    try {
+      var prevInputs = dom.engine.querySelectorAll('input[id], textarea[id]');
+      for (var di = 0; di < prevInputs.length; di++) {
+        var pf = prevInputs[di];
+        if (!pf.id || pf.id === 'setPin') continue;
+        if (pf.type === 'checkbox' || pf.type === 'radio' || pf.type === 'file') continue;
+        if (pf.value !== pf.defaultValue) drafts[pf.id] = pf.value;
+      }
+      var prevView = document.getElementById('view-engine');
+      prevScroll = prevView ? (prevView.scrollTop || 0) : 0;
+    } catch (e) {}
     var s = state.settings;
     var online = (typeof navigator === 'undefined' || navigator.onLine !== false);
     var secsOpts = [600, 900, 1200, 1800].map(function (n) { return '<option value="' + n + '"' + (Number(s.videoSeconds) === n ? ' selected' : '') + '>' + fmtDur(n) + (n === VIDEO_DEFAULT_SECONDS ? ' (default)' : '') + '</option>'; }).join('');
@@ -6740,12 +6962,17 @@
     var imgModeLabel = s.pollinationsKey ? 'flux · API key saved' : (bridgeConfigured() ? 'flux · via bridge, IP rotates' : 'flux · keyless (1 / 45 s per network)');
     var allModelIds = Object.keys(MODELS);
     var zenCount = 0;
+    var zenFreeCount = 0;
     var freeCount = 0;
+    var zenFreeNames = [];
     allModelIds.forEach(function (id) {
       var km = MODELS[id].kind;
       if (km === 'zen' || km === 'zen-free') zenCount++;
+      if (km === 'zen-free') { zenFreeCount++; zenFreeNames.push(id); }
       if (MODELS[id].free) freeCount++;
     });
+    var zenCheck = zenCheckFor(s.zenKey);
+    var zenGood = s.zenKey && zenCheck && (zenCheck.state === 'ok' || zenCheck.state === 'accepted_quota' || zenCheck.state === 'accepted_empty');
     var keyed = [];
     if (s.openaiKey) keyed.push('OpenAI');
     if (s.anthropicKey) keyed.push('Anthropic');
@@ -6758,11 +6985,11 @@
     dom.engine.innerHTML = '' +
       '<div class="card">' +
         '<div class="card-title">Standalone engine</div>' +
-        '<div class="card-sub">Runs inside this app on the phone - no laptop, no bridge, no account needed. Every pick sends its exact real model id to its own provider - never another model in its place.</div>' +
+        '<div class="card-sub">Runs inside this app on the phone - no laptop and no bridge server needed. Every pick sends its exact real model id to its own provider or to OpenCode Zen under that same id. A different model answers only through the visible fallback chain below, and the reply bubble names the real answerer and the failure reason. Keys are optional: zero-cost routes need none; paid routes need the matching vendor key or a Zen key (and Zen credit for paid Zen ids).</div>' +
         '<div class="kv"><span>Network</span><b>' + (online ? 'online' : 'offline') + '</b></div>' +
         '<div class="kv"><span>Chat model</span><b>' + esc(modelLabel(state.model)) + '</b></div>' +
         '<div class="kv"><span>Model id</span><b>' + esc(curModel.id) + '</b></div>' +
-        '<div class="kv"><span>Models</span><b>' + allModelIds.length + ' chat models (' + zenCount + ' OpenCode Zen, ' + freeCount + ' free) + live catalog</b></div>' +
+        '<div class="kv"><span>Models</span><b>' + allModelIds.length + ' chat models \u00b7 ' + zenCount + ' on OpenCode Zen (' + zenFreeCount + ' zero-cost) \u00b7 ' + freeCount + ' zero-cost total \u00b7 ' + esc(catalogSummary()) + '</b></div>' +
         '<div class="kv"><span>Saved keys</span><b>' + esc(keySummary) + '</b></div>' +
         '<div class="kv"><span>Voice input</span><b>mic enabled</b></div>' +
         '<div class="kv"><span>Chats on phone</span><b>' + state.chats.length + '</b></div>' +
@@ -6770,7 +6997,7 @@
         '<div class="kv"><span>HTTP path</span><b>' + esc(httpPathLabel()) + '</b></div>' +
         '<div class="kv"><span>Keys vault</span><b>' + esc(vaultLabel()) + '</b></div>' +
         '<div class="kv"><span>Live catalog</span><b>' + esc(catalogSummary()) + '</b></div>' +
-        '<div class="kv"><span>Free chat</span><b>Zen zero-cost models, Pollinations openai-fast (Nemotron 3.5 Lightning), 3 LLM7 turbo</b></div>' +
+        '<div class="kv"><span>Zero-cost chat</span><b>Zen zero-cost models + Pollinations openai-fast (Nemotron 3.5 Lightning) + 3 LLM7 turbo - keyless, each with a per-network-IP free quota (HTTP 429 when used up)</b></div>' +
         '<div class="kv"><span>Images</span><b>' + esc(imgModeLabel) + ' + Zen image models in Media</b></div>' +
         '<div class="kv"><span>Video</span><b>canvas studio 10-30 min + Zen video models in Media</b></div>' +
         '<div class="kv"><span>Theme</span><b>' + (s.theme === 'light' ? 'light' : 'dark (black)') + '</b></div>' +
@@ -6785,7 +7012,7 @@
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">OpenAI - API key (ChatGPT models)</div>' +
-        '<div class="card-sub">With an OpenAI key saved, GPT-5 / GPT-5.x / GPT-6.x (gpt-5.4, gpt-6.3-astra, ...) call api.openai.com with the exact id picked. With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt. No other model answers in its place.</div>' +
+        '<div class="card-sub">With an OpenAI key saved, GPT-5 / GPT-5.x / GPT-6.x (gpt-5.4, gpt-6.3-astra, ...) call api.openai.com with the exact id picked. With no key, the same id is tried through OpenCode Zen when a Zen key is saved (the Zen gateway surface from the catalog: responses); otherwise the chat shows the key prompt. Another model answers only through the visible fallback chain in Engine, and the bubble names it.</div>' +
         '<label class="field-label" for="setOpenaiKey">API key</label>' +
         '<input id="setOpenaiKey" class="field" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" value="' + esc(s.openaiKey || '') + '">' +
         '<div class="row"><button id="saveOpenaiKey" class="btn primary" type="button">Save key</button><button id="clearOpenaiKey" class="btn" type="button">Remove</button></div>' +
@@ -6793,7 +7020,7 @@
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Anthropic - API key (Claude models)</div>' +
-        '<div class="card-sub">With an Anthropic key saved, every Claude model (Opus, Sonnet, Haiku, Fable) calls api.anthropic.com with the exact id. With no key, the same id is tried through OpenCode Zen when a Zen key is saved; otherwise the chat shows the key prompt. No other model answers in its place.</div>' +
+        '<div class="card-sub">With an Anthropic key saved, every Claude model (Opus, Sonnet, Haiku, Fable) calls api.anthropic.com with the exact id. With no key, the same id is tried through OpenCode Zen when a Zen key is saved (the messages surface); otherwise the chat shows the key prompt. Another model answers only through the visible fallback chain in Engine, and the bubble names it.</div>' +
         '<label class="field-label" for="setAnthropicKey">API key</label>' +
         '<input id="setAnthropicKey" class="field" type="password" placeholder="sk-ant-..." autocomplete="off" spellcheck="false" value="' + esc(s.anthropicKey || '') + '">' +
         '<div class="row"><button id="saveAnthropic" class="btn primary" type="button">Save key</button><button id="clearAnthropic" class="btn" type="button">Remove</button></div>' +
@@ -6825,11 +7052,11 @@
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">OpenCode Zen - API key</div>' +
-        '<div class="card-sub">OpenCode Zen serves ' + zenCount + ' models: the GPT, Claude, Gemini, Grok and DeepSeek ids plus Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon and Flint. Requests go through the app\'s native HTTP bridge, so WebView CORS never blocks them. The 9 zero-cost Zen models (big-pickle, iceman-free, deepseek-v4.1-flash-free, muse-ember-1.1-free, flint-v1.1-free, hy4-flash-free, mimo-v2.6-flash-free, nemotron-3.5-super-vl-free, nemotron-3.5-lightning-free) work keyless on the public bearer; every other Zen id needs your Zen key saved here and is sent alone, never swapped for another model.</div>' +
+        '<div class="card-sub">OpenCode Zen serves ' + zenCount + ' bundled chat models behind one key: GPT, Claude, Gemini, Grok, DeepSeek, Qwen, GLM, Kimi, MiniMax, Mistral, Muse, Nemotron, HY, MiMo, Amazon and Flint - plus any new ids the live catalog adds. The ' + zenFreeCount + ' zero-cost Zen models (' + esc(zenFreeNames.join(', ')) + ') answer keyless on the public bearer, but they are rate-limited per network IP: when that quota is used up Zen answers HTTP 429 until it resets. Every other Zen model needs this key saved AND a positive balance on the OpenCode Console account - a $0 balance answers HTTP 402. Create the key in a browser at <a class="link" href="' + ZEN_CONSOLE_URL + '" target="_blank" rel="noreferrer">opencode.ai/console</a> (Account \u2192 Personal API keys \u2192 Add API key); the CLI or app sign-in cannot create one. Inside the APK every request goes through the app\'s native HTTP bridge, so WebView CORS never blocks it; the browser PWA cannot call opencode.ai (CORS), so Zen routes work only in the APK. The key is kept in the ' + esc(vaultLabel()) + ' and sent only to opencode.ai.</div>' +
         '<label class="field-label" for="setZenKey">Zen API key</label>' +
-        '<input id="setZenKey" class="field" type="password" placeholder="Zen API key" autocomplete="off" spellcheck="false" value="' + esc(s.zenKey || '') + '">' +
-        '<div class="row"><button id="saveZenKey" class="btn primary" type="button">Save key</button><button id="clearZenKey" class="btn" type="button">Clear</button></div>' +
-        '<div class="card-status' + (s.zenKey ? ' ok' : '') + '" id="zenStatus">' + (s.zenKey ? 'Key saved - paid Zen models use your key; the 9 free Zen models still work keyless.' : 'No key - the 9 free Zen models use the public bearer; paid Zen models show the key prompt.') + '</div>' +
+        '<input id="setZenKey" class="field" type="password" placeholder="paste your OpenCode Zen key" autocomplete="off" spellcheck="false" value="' + esc(s.zenKey || '') + '">' +
+        '<div class="row"><button id="saveZenKey" class="btn primary" type="button">Save key</button><button id="toggleZenKey" class="btn" type="button">Show</button><button id="verifyZenKey" class="btn" type="button">Verify key</button><button id="clearZenKey" class="btn" type="button">Clear</button></div>' +
+        '<div class="card-status' + (zenGood ? ' ok' : '') + '" id="zenStatus">' + esc(zenVerifySummary(zenCheck, !!s.zenKey, zenFreeCount)) + '</div>' +
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Custom OpenAI-compatible API</div>' +
@@ -6878,7 +7105,7 @@
       '</div>' +
       '<div class="card">' +
         '<div class="card-title">Live catalog - OpenCode Zen models</div>' +
-        '<div class="card-sub">Pulls GET opencode.ai/zen/v1/models (145 real models incl. image, video, speech, transcription, embedding and decision models) and merges it over the bundled list. The snapshot is cached on the phone. New chat ids route through the Zen gateway on the exact surface the catalog names (chat-completions, messages, responses, generate-content).</div>' +
+        '<div class="card-sub">Pulls GET opencode.ai/zen/v1/models (the live list: chat, image, video, speech, transcription, embedding, decision and realtime entries) and merges it over the bundled list. The snapshot is cached on the phone. New chat ids route through the Zen gateway on the exact surface the catalog names (chat-completions, messages, responses, interactions/generate-content). Zero-cost ids use the public bearer; paid ids follow the Zen key + balance rules above.</div>' +
         '<div class="card-status' + (Object.keys(ZEN_CATALOG).length ? ' ok' : '') + '" id="catalogStatus">' + esc(catalogSummary()) + (state.settings.catalogAt ? ' \u00b7 cached ' + esc(relTime(state.settings.catalogAt)) : '') + '</div>' +
         '<div class="row"><button id="refreshCatalogBtn" class="btn primary" type="button">Refresh catalog now</button></div>' +
       '</div>' +
@@ -6998,18 +7225,37 @@
       toast('DeepSeek key removed - DeepSeek models now use a Zen key or show the key prompt');
     });
     $('saveZenKey').addEventListener('click', function () {
-      state.settings.zenKey = String($('setZenKey').value || '').trim();
+      var val = String($('setZenKey').value || '').trim();
+      var prev = String(state.settings.zenKey || '').trim();
+      state.settings.zenKey = val;
+      if (!val || zenKeyFp(val) !== zenKeyFp(prev)) state.settings.zenKeyCheck = null;
       saveState();
       renderEngine();
       updateComposer();
-      toast(state.settings.zenKey ? 'Zen key saved - paid Zen models use your key' : 'Zen key removed');
+      if (val) {
+        toast('Zen key saved - verifying\u2026');
+        runZenVerify();
+      } else {
+        toast('Zen key removed - zero-cost Zen models still use the public bearer');
+      }
     });
+    var zenShowBtn = $('toggleZenKey');
+    if (zenShowBtn) zenShowBtn.addEventListener('click', function () {
+      var zinp = $('setZenKey');
+      if (!zinp) return;
+      var show = zinp.type === 'password';
+      zinp.type = show ? 'text' : 'password';
+      zenShowBtn.textContent = show ? 'Hide' : 'Show';
+    });
+    var zenVerifyBtn = $('verifyZenKey');
+    if (zenVerifyBtn) zenVerifyBtn.addEventListener('click', function () { runZenVerify(); });
     $('clearZenKey').addEventListener('click', function () {
       state.settings.zenKey = '';
+      state.settings.zenKeyCheck = null;
       saveState();
       renderEngine();
       updateComposer();
-      toast('Zen key removed - only the 9 free Zen models stay keyless');
+      toast('Zen key removed - zero-cost Zen models still use the public bearer');
     });
     $('themeDarkBtn').addEventListener('click', function () { setTheme('dark'); });
     $('themeLightBtn').addEventListener('click', function () { setTheme('light'); });
@@ -7196,6 +7442,15 @@
       refreshBridgeStatus();
       bridgePollTimer = setInterval(refreshBridgeStatus, 6000);
     }
+    // v2.10: put back the unsaved drafts and scroll position captured before the re-render.
+    try {
+      Object.keys(drafts).forEach(function (fid) {
+        var elx = document.getElementById(fid);
+        if (elx && (elx.tagName === 'INPUT' || elx.tagName === 'TEXTAREA')) elx.value = drafts[fid];
+      });
+      var nextView = document.getElementById('view-engine');
+      if (nextView && prevScroll) nextView.scrollTop = prevScroll;
+    } catch (e) {}
   }
 
   // ------------------------------------------------------------------ composer + send flow
@@ -7848,6 +8103,11 @@
       videoStatusOf: videoStatusOf, videoSubmitSpec: videoSubmitSpec, videoPollUrls: videoPollUrls, generateVideoMedia: generateVideoMedia,
       probeModel: probeModel, healthScopeIds: healthScopeIds, usageHtml: usageHtml, modelMatchesFilter: modelMatchesFilter,
       pinHashOf: pinHashOf, setPinLock: setPinLock, clearPinLock: clearPinLock, checkPin: checkPin,
+      // v2.10: Zen key verify, friendly Zen errors, bundled surface map, picker key hints
+      ZEN_CONSOLE_URL: ZEN_CONSOLE_URL, ZEN_PROBE_MODEL: ZEN_PROBE_MODEL, ZEN_ROUTE_GROUPS: ZEN_ROUTE_GROUPS, BUNDLED_META: BUNDLED_META,
+      metaFor: metaFor, zenErrMessage: zenErrMessage, waitLabel: waitLabel, readErrorBody: readErrorBody, shortErr: shortErr,
+      zenKeyFp: zenKeyFp, zenCheckFor: zenCheckFor, zenVerifySummary: zenVerifySummary, zenCheckToast: zenCheckToast,
+      verifyZenKey: verifyZenKey, runZenVerify: runZenVerify, modelKeyHint: modelKeyHint, renderEngine: renderEngine,
       getCatalog: function () { return { raw: ZEN_CATALOG, meta: CATALOG_META, media: CATALOG_MEDIA, added: CATALOG_CHAT_ADDED }; },
       resetCatalogTest: function () { applyCatalog([]); },
       resetV26Test: function () {
